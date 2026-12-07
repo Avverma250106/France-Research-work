@@ -280,6 +280,8 @@ class EnergyManagementEnv:
             "actual_energy_served_by_station": actual_energy_served,
             "actual_unserved": actual_unserved_total,
             "actual_unserved_by_station": actual_unserved_by_station,
+            "renewable_used_by_station": renewable_used_by_station,
+            "grid_used_by_station": grid_used_by_station,
             "unused_or_curtailed_energy": unused_total,
             "unused_or_curtailed_by_station": unused_by_station,
             "allocated_energy": allocated_total,

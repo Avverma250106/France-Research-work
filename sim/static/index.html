@@ -29,6 +29,8 @@ body{background:var(--bg);color:var(--ink);font-family:var(--disp);overflow:hidd
 .rail{background:var(--panel);border-left:1px solid var(--rule);display:flex;flex-direction:column;overflow:hidden}
 .rail header{padding:16px 18px 14px;border-bottom:1px solid var(--rule);display:flex;flex-direction:column;gap:8px}
 h1{font-size:17px;font-weight:700;letter-spacing:-.015em;margin:0}
+.twin-link{font-family:var(--mono);font-size:10px;color:var(--hydro);text-decoration:none}
+.twin-link:hover{text-decoration:underline}
 .badges{display:flex;flex-wrap:wrap;gap:6px}
 .badge{font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;padding:3px 7px;border-radius:2px;border:1px solid var(--rule);color:var(--muted)}
 .badge.warn{color:var(--warn);border-color:var(--warn)}
@@ -94,9 +96,12 @@ tbody tr:last-child td{border-bottom:none}
   <aside class="rail">
     <header>
       <h1>IRVE Load Simulator</h1>
+      <a class="twin-link" href="/twin">Paris Smart City Digital Twin ↗</a>
       <div class="badges">
         <span class="badge warn" id="b-source">loading</span>
-        <span class="badge info">leakage-safe forecast</span>
+        <span class="badge warn" id="b-model-mode" title="Model target contract is not verified">
+          exploratory inference
+        </span>
         <span class="badge" id="b-speed">—</span>
       </div>
       <label class="location-picker" for="dataset-select">
@@ -109,13 +114,12 @@ tbody tr:last-child td{border-bottom:none}
         Mode
         <select id="mode-select" aria-label="Simulation mode" disabled>
           <option value="osm">REAL · OpenStreetMap</option>
-          <option value="synthetic">SYNTHETIC · offline demo</option>
+          <option value="synthetic">MODELLED · OFFLINE DEMO</option>
         </select>
       </label>
       <label class="location-picker" for="strategy-select">
         Allocation strategy
         <select id="strategy-select" aria-label="Allocation strategy">
-          <option value="proportional">proportional</option>
           <option value="mappo">mappo</option>
         </select>
       </label>
@@ -127,7 +131,7 @@ tbody tr:last-child td{border-bottom:none}
       <div class="block">
         <h2>Allocation strategy</h2>
         <div class="kv">
-          <div><span class="k">Current</span><span class="v" id="strategy-current">proportional</span></div>
+          <div><span class="k">Current</span><span class="v" id="strategy-current">mappo</span></div>
           <div><span class="k">Utilization</span><span class="v" id="strategy-utilization">—</span></div>
           <div><span class="k">Grid used</span><span class="v" id="strategy-grid">—</span></div>
           <div><span class="k">Actual served</span><span class="v" id="strategy-served">—</span></div>
@@ -275,12 +279,17 @@ map.on("load", () => {
 map.on("click", "stations", ev => {
   const p = ev.features && ev.features[0] && ev.features[0].properties;
   if (!p) return;
+  const capacitySource = p.capacity_source === "synthetic"
+    ? "modelled estimate"
+    : p.capacity_source === "osm_tagged"
+      ? "station metadata"
+      : p.capacity_source;
   const content = document.createElement("div");
   const title = document.createElement("strong");
   title.textContent = p.label;
   const details = document.createElement("div");
   details.textContent = `Rated power: ${p.rated_kw_known ? `${p.rated_kw} kW` : "not tagged"}`
-    + ` (${p.capacity_source})`
+    + ` (${capacitySource})`
     + ` · charging points: ${p.n_points} (${p.n_points_source})`
     + ` · access: ${p.access} · operator: ${p.operator}`;
   content.append(title, details);
@@ -322,7 +331,7 @@ function setStations(list) {
     type: "Feature", properties: {
       rated_kw: s.rated_kw == null ? 7.4 : Number(s.rated_kw),
       rated_kw_known: s.rated_kw != null,
-      capacity_source: s.capacity_source || "synthetic",
+      capacity_source: s.capacity_source || "modelled estimate",
       label: s.label,
       n_points: s.n_points,
       n_points_source: s.n_points_source,
@@ -360,7 +369,7 @@ function onHello(f) {
   activeMode = mode;
   const selector = $("dataset-select");
   $("mode-select").value = mode;
-  $("strategy-select").value = f.allocation_strategy || f.strategy || "proportional";
+  $("strategy-select").value = f.allocation_strategy || f.strategy || "mappo";
   if ([...selector.options].some(option => option.value === dataset)) {
     selector.value = dataset;
   }
@@ -369,19 +378,28 @@ function onHello(f) {
   if (ready) updateMarkers(); else map.once("load", updateMarkers);
   const synthetic = geography.station_source !== "openstreetmap";
   const source = $("b-source");
-  source.textContent = synthetic ? "synthetic geography" : "real OSM geography";
+  source.textContent = synthetic ? "modelled geography" : "OpenStreetMap geography";
   source.className = "badge " + (synthetic ? "warn" : "info");
+  const modelMetadata = f.model_metadata || {};
+  const modelMode = $("b-model-mode");
+  const validatedForecast = modelMetadata.operating_mode === "validated_forecast";
+  modelMode.textContent = validatedForecast
+    ? "validated forecast"
+    : `exploratory · target ${modelMetadata.target_contract_status || "unknown"}`;
+  modelMode.className = "badge " + (validatedForecast ? "info" : "warn");
+  modelMode.title = modelMetadata.domain_shift_warning
+    || "Forecast target contract is independently verified.";
   $("b-speed").textContent = `1 sim-hour / ${f.sim_hour_wall_seconds}s`;
   $("geography-note").textContent = geography.provider === "OpenStreetMap Overpass"
     ? `${geography.dataset_label}: ${geography.selected_station_count} selected of `
       + `${geography.available_station_count} OSM stations · ${geography.attribution}`
-    : geography.location_note || "Synthetic station geography.";
+    : geography.location_note || "Modelled station geography.";
   $("note").innerHTML = geography.provider === "OpenStreetMap Overpass"
     ? "<b>Real charging-station geography with historical-data-driven demand profiles.</b> " +
       "OSM points are controlled by the existing six-agent MAPPO checkpoint. " +
       "Demand is the selected dataset's historical aggregate profile, distributed " +
       "across stations for simulation; it is not station-specific observed demand."
-    : "<b>Synthetic mode.</b> Station coordinates and demand profiles are synthetic.";
+    : "<b>Modelled demo.</b> Station coordinates and demand profiles are simulation inputs.";
   if (refreshOptions) void loadDatasetOptions(mode);
 }
 
@@ -426,7 +444,7 @@ async function switchSelection() {
   $("mode-select").disabled = true;
   $("geography-note").textContent = selectedMode === "osm"
     ? "Loading cached or live OSM station data…"
-    : "Starting the synthetic Paris demo…";
+    : "Starting the modelled Paris demo…";
   try {
     const response = await fetch("/api/station-dataset", {
       method: "POST",
@@ -453,7 +471,7 @@ $("mode-select").addEventListener("change", async () => {
 
 async function updateStrategySelection(strategy) {
   const select = $("strategy-select");
-  if (!strategy || !["proportional", "mappo"].includes(strategy)) return;
+  if (strategy !== "mappo") return;
   select.value = strategy;
   try {
     const response = await fetch("/api/allocation-strategy", {
@@ -475,7 +493,7 @@ $("strategy-select").addEventListener("change", () => {
 
 function onHour(f) {
   const o = f.overall;
-  const strategy = f.strategy || f.controller || $("strategy-select").value || "proportional";
+  const strategy = f.strategy || f.controller || $("strategy-select").value || "mappo";
   $("strategy-select").value = strategy;
   $("strategy-current").textContent = strategy;
   const metrics = (f.allocation && f.allocation.metrics) || {};

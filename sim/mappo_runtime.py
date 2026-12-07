@@ -24,7 +24,10 @@ class MAPPOController:
         self,
         stations: Sequence[Mapping[str, object]],
         checkpoint_path: str | Path = "artifacts/marl/mappo_final.pt",
+        *,
+        model_metadata: Mapping[str, object] | None = None,
     ):
+        self.model_metadata = dict(model_metadata or {})
         self.stations = tuple(stations)
         self.station_ids = tuple(str(station["id"]) for station in stations)
         if len(self.station_ids) != MAX_STATIONS or len(set(self.station_ids)) != MAX_STATIONS:
@@ -73,6 +76,12 @@ class MAPPOController:
         self._pending_action = None
         self.last_step = None
 
+    def reset(self):
+        self._initialized = False
+        self._pending_forecast = None
+        self._pending_action = None
+        self.last_step = None
+
     @staticmethod
     def _capacity_kwh(station: Mapping[str, object]) -> float:
         tagged_kw = station.get("rated_kw")
@@ -84,6 +93,8 @@ class MAPPOController:
         self,
         current_demand: Mapping[str, float],
         forecast: Mapping[str, float],
+        *,
+        renewable_available: float = RENEWABLE_AVAILABILITY_KWH,
     ) -> dict:
         """Generate the next-hour allocation plan from the trained actor ensemble."""
         if set(current_demand) != set(self.station_ids):
@@ -95,7 +106,7 @@ class MAPPOController:
             observations, _ = self.environment.reset(
                 current_demand,
                 forecast,
-                renewable_available=RENEWABLE_AVAILABILITY_KWH,
+                renewable_available=renewable_available,
                 grid_capacity=GRID_CAPACITY_KWH,
                 forecast_source="model",
             )
@@ -187,4 +198,5 @@ class MAPPOController:
             ),
             "completed_step": completed,
             "controller": "MAPPO",
+            "model_metadata": self.model_metadata,
         }

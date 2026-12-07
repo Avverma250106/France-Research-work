@@ -9,8 +9,8 @@ needs no network at all.
 Build the cache:   python3 -m sim.roads
 Runtime:           RoadNetwork.load() -> .route((lon,lat), (lon,lat))
 
-If the cache is absent the simulation falls back to approximated paths, so this
-is an enhancement rather than a dependency.
+If the cache is absent, a deterministic connected synthetic street graph keeps
+the offline demo routable without representing its geometry as real Paris data.
 """
 
 import json
@@ -21,6 +21,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import networkx as nx
+import numpy as np
 
 ART = Path("artifacts")
 CACHE = ART / "roads.json"
@@ -148,12 +149,83 @@ def save(G, path=CACHE):
 
 
 class RoadNetwork:
-    def __init__(self, G):
+    def __init__(self, G, routing_mode="osm_cached"):
         self.G = G
+        self.routing_mode = routing_mode
         self.buckets = defaultdict(list)
         for n in G.nodes():
             self.buckets[(int(n[0] / GRID), int(n[1] / GRID))].append(n)
         self._cache = {}
+
+    @classmethod
+    def synthetic(cls, stations, seed=5):
+        """Build a reproducible, connected, irregular street-like graph."""
+        if not stations:
+            raise ValueError("Synthetic routing requires at least one station.")
+        rng = np.random.default_rng(seed)
+        coordinates = [
+            (float(station["lon"]), float(station["lat"]))
+            for station in stations
+        ]
+        min_lon = min(point[0] for point in coordinates) - 0.018
+        max_lon = max(point[0] for point in coordinates) + 0.018
+        min_lat = min(point[1] for point in coordinates) - 0.014
+        max_lat = max(point[1] for point in coordinates) + 0.014
+        columns, rows = 22, 18
+        lon_step = (max_lon - min_lon) / (columns - 1)
+        lat_step = (max_lat - min_lat) / (rows - 1)
+        nodes = {}
+        for row in range(rows):
+            for column in range(columns):
+                lon_jitter = 0.0 if column in {0, columns - 1} else (
+                    rng.uniform(-0.2, 0.2) * lon_step
+                )
+                lat_jitter = 0.0 if row in {0, rows - 1} else (
+                    rng.uniform(-0.2, 0.2) * lat_step
+                )
+                nodes[(row, column)] = (
+                    round(min_lon + column * lon_step + lon_jitter, 6),
+                    round(min_lat + row * lat_step + lat_jitter, 6),
+                )
+
+        graph = nx.Graph()
+        graph.add_nodes_from(nodes.values())
+        for row in range(rows):
+            for column in range(columns):
+                point = nodes[(row, column)]
+                neighbors = []
+                if column + 1 < columns:
+                    neighbors.append(nodes[(row, column + 1)])
+                if row + 1 < rows:
+                    neighbors.append(nodes[(row + 1, column)])
+                if row + 1 < rows and column + 1 < columns:
+                    if rng.random() < 0.24:
+                        neighbors.append(nodes[(row + 1, column + 1)])
+                if row + 1 < rows and column > 0:
+                    if rng.random() < 0.18:
+                        neighbors.append(nodes[(row + 1, column - 1)])
+                for neighbor in neighbors:
+                    graph.add_edge(
+                        point,
+                        neighbor,
+                        weight=_haversine(point, neighbor),
+                        geom=[list(point), list(neighbor)],
+                    )
+        return cls(graph, routing_mode="synthetic_network")
+
+    def origin_points(self, bounds=None):
+        """Return stable candidate spawn nodes, optionally clipped to bounds."""
+        nodes = sorted(self.G.nodes())
+        if bounds is not None:
+            min_lon, min_lat, max_lon, max_lat = bounds
+            filtered = [
+                node for node in nodes
+                if min_lon <= node[0] <= max_lon
+                and min_lat <= node[1] <= max_lat
+            ]
+            if filtered:
+                nodes = filtered
+        return [list(node) for node in nodes]
 
     @classmethod
     def load(cls, path=CACHE):
@@ -190,8 +262,15 @@ class RoadNetwork:
     def route(self, origin, dest):
         """Street path between two lon/lat points, or None if unroutable."""
         a, b = self.nearest(origin), self.nearest(dest)
-        if a is None or b is None or a == b:
+        if a is None or b is None:
             return None
+        if a == b:
+            path = [list(origin), list(a), list(dest)]
+            compact = [path[0]]
+            for point in path[1:]:
+                if point != compact[-1]:
+                    compact.append(point)
+            return compact if len(compact) > 1 else None
         key = (a, b)
         if key in self._cache:
             coords = self._cache[key]

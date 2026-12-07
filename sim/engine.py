@@ -1,22 +1,18 @@
 """Simulation engine: vehicles on a fast clock, the model on an hourly clock.
 
-Vehicles move continuously so the map animates smoothly. The model fires only
-when a simulated hour closes, because that is the resolution it was trained at.
-The simulation is the source of ground truth - it knows exactly how much energy
-each session drew - so predicted-vs-actual is genuine rather than replayed.
-
-Energy is allocated to hours with the same proportional rule as
-session_to_hourly.split_session_energy. If it were allocated any other way,
-predicted and actual would not be measuring the same quantity.
+Vehicles follow road routes (or a deterministic street-grid fallback) at a
+bounded speed. The model fires only when a simulated hour closes, because that
+is the resolution it was trained at. The simulation remains the source of
+ground truth for charging energy.
 """
 
 import math
+from bisect import bisect_right
 from collections import deque
 
 import numpy as np
 import pandas as pd
 
-from marl.baseline import proportional_allocation
 from marl.config import MAX_STATIONS
 
 from . import stations as st
@@ -25,17 +21,30 @@ from .demand_profiles import HistoricalDemandProfile
 # KEEP_HOURS is re-exported: the engine owns the ring buffer, so callers
 # (and test_sim_forecast) reasonably look for the window length here.
 from .features_rt import KEEP_HOURS, FeatureBuffer
+from .infrastructure import SyntheticInfrastructure
 from .mappo_runtime import MAPPOController
 from .roads import RoadNetwork
 from .station_provider import DATASET_CONFIG
+from .synthetic_warmup import WARMUP_SEED, generate_synthetic_warmup
 
 SIM_HOUR_WALL_SECONDS = 8.0        # 1 simulated hour per 8 wall seconds
 METRIC_WINDOW = 72                  # rolling window, in simulated hours
+TRIP_SPEED_KPH = (18.0, 32.0)
 
+
+class MAPPOInferenceError(RuntimeError):
+    """A policy inference failure; there is deliberately no fallback policy."""
+
+    def __init__(self, message, *, completed_frame=None):
+        super().__init__(message)
+        self.completed_frame = completed_frame
 
 
 class Session:
-    __slots__ = ("entity_id", "station_id", "connect", "end", "energy_kwh", "departed")
+    __slots__ = (
+        "entity_id", "station_id", "connect", "end", "energy_kwh", "departed",
+        "vehicle_id", "duration",
+    )
 
     def __init__(self, entity_id, station_id, connect, end, energy_kwh):
         self.departed = False
@@ -43,7 +52,13 @@ class Session:
         self.station_id = station_id
         self.connect = connect
         self.end = end
+        self.duration = end - connect
         self.energy_kwh = energy_kwh
+        self.vehicle_id = None
+
+    def start(self, timestamp):
+        self.connect = timestamp
+        self.end = timestamp + self.duration
 
     def allocated(self, h0, h1):
         """kWh falling in [h0, h1), proportional to overlap - matches training."""
@@ -59,43 +74,142 @@ class Session:
 
 
 class Vehicle:
-    __slots__ = ("id", "path", "depart", "arrive", "station", "entity_id", "session", "kind")
+    __slots__ = (
+        "id", "path", "depart", "arrive", "station", "entity_id", "session",
+        "kind", "state", "speed_kph", "progress_m", "route_length_m",
+        "route_version", "_cumulative_m",
+    )
 
-    def __init__(self, vid, path, depart, arrive, station, entity_id, session, kind="in"):
-        self.kind = kind
+    def __init__(
+        self, vid, path, depart, station, entity_id, session, speed_kph, kind="in"
+    ):
         self.id = vid
-        self.path = path
-        self.depart = depart
-        self.arrive = arrive
         self.station = station
         self.entity_id = entity_id
         self.session = session
+        self.kind = kind
+        self.state = "departing" if kind == "out" else "approaching"
+        self.speed_kph = float(speed_kph)
+        if not math.isfinite(self.speed_kph) or not (
+            TRIP_SPEED_KPH[0] <= self.speed_kph <= TRIP_SPEED_KPH[1]
+        ):
+            raise ValueError(
+                f"Vehicle speed must be within {TRIP_SPEED_KPH[0]}-"
+                f"{TRIP_SPEED_KPH[1]} km/h."
+            )
+        self.progress_m = 0.0
+        self.route_version = 0
+        self._set_route(path)
+        self.depart = depart
+        self.arrive = depart + pd.Timedelta(
+            seconds=max(1.0, self.route_length_m / (self.speed_kph / 3.6))
+        )
+
+    def _set_route(self, path):
+        if len(path) < 2:
+            raise ValueError("A vehicle route must contain at least two points.")
+        self.path = [[float(point[0]), float(point[1])] for point in path]
+        self._cumulative_m = [0.0]
+        for start, end in zip(self.path, self.path[1:]):
+            self._cumulative_m.append(
+                self._cumulative_m[-1] + _distance_m(start, end)
+            )
+        self.route_length_m = self._cumulative_m[-1]
+
+    def start_charging(self, session_end):
+        self.state = "charging"
+        self.progress_m = self.route_length_m
+        self.arrive = session_end
+
+    def start_departure(self, path, depart, speed_kph):
+        self._set_route(path)
+        self.progress_m = 0.0
+        self.speed_kph = float(speed_kph)
+        if not math.isfinite(self.speed_kph) or not (
+            TRIP_SPEED_KPH[0] <= self.speed_kph <= TRIP_SPEED_KPH[1]
+        ):
+            raise ValueError(
+                f"Vehicle speed must be within {TRIP_SPEED_KPH[0]}-"
+                f"{TRIP_SPEED_KPH[1]} km/h."
+            )
+        self.depart = depart
+        self.arrive = depart + pd.Timedelta(
+            seconds=max(1.0, self.route_length_m / (self.speed_kph / 3.6))
+        )
+        self.kind = "out"
+        self.state = "departing"
+        self.session = None
+        self.route_version += 1
+
+    def pose(self, now):
+        if self.state in {"charging", "queued"}:
+            return self.path[-1][:], self.progress_m, _bearing_degrees(
+                self.path[-2], self.path[-1]
+            )
+
+        elapsed = max(0.0, (now - self.depart).total_seconds())
+        distance = min(
+            self.route_length_m,
+            elapsed * self.speed_kph / 3.6,
+        )
+        self.progress_m = max(self.progress_m, distance)
+        remaining = self.route_length_m - self.progress_m
+        if self.state == "approaching" and remaining <= max(
+            100.0, self.speed_kph / 3.6 * 45.0
+        ):
+            self.state = "arriving"
+        if self.progress_m >= self.route_length_m:
+            return self.path[-1][:], self.progress_m, _bearing_degrees(
+                self.path[-2], self.path[-1]
+            )
+
+        segment = min(
+            max(bisect_right(self._cumulative_m, self.progress_m) - 1, 0),
+            len(self.path) - 2,
+        )
+        while (
+            segment < len(self.path) - 1
+            and self._cumulative_m[segment + 1] <= self._cumulative_m[segment]
+        ):
+            segment += 1
+        if segment >= len(self.path) - 1:
+            return self.path[-1][:], self.progress_m, _bearing_degrees(
+                self.path[-2], self.path[-1]
+            )
+
+        length = self._cumulative_m[segment + 1] - self._cumulative_m[segment]
+        local = (self.progress_m - self._cumulative_m[segment]) / length
+        start, end = self.path[segment], self.path[segment + 1]
+        position = [
+            start[0] + (end[0] - start[0]) * local,
+            start[1] + (end[1] - start[1]) * local,
+        ]
+        return position, self.progress_m, _bearing_degrees(start, end)
 
     def position(self, now):
-        frac = (now - self.depart).total_seconds() / max(
-            1.0, (self.arrive - self.depart).total_seconds())
-        frac = min(max(frac, 0.0), 1.0)
-        n = len(self.path) - 1
-        seg = min(int(frac * n), n - 1)
-        local = frac * n - seg
-        (x0, y0), (x1, y1) = self.path[seg], self.path[seg + 1]
-        return [x0 + (x1 - x0) * local, y0 + (y1 - y0) * local]
+        return self.pose(now)[0]
 
 
-def _street_path(rng, origin, dest):
-    """A few axis-aligned legs with jitter, so movement reads as streets."""
-    ox, oy = origin
-    dx, dy = dest
-    mid_x = ox + (dx - ox) * rng.uniform(0.45, 0.75)
-    mid_y = oy + (dy - oy) * rng.uniform(0.25, 0.55)
-    j = 0.0035
-    return [
-        [ox, oy],
-        [mid_x + rng.normal(0, j), oy + rng.normal(0, j)],
-        [mid_x + rng.normal(0, j), mid_y + rng.normal(0, j)],
-        [dx + rng.normal(0, j), mid_y + rng.normal(0, j)],
-        [dx, dy],
-    ]
+def _distance_m(start, end):
+    earth_radius_m = 6_371_000.0
+    lat1, lat2 = math.radians(start[1]), math.radians(end[1])
+    delta_lat = lat2 - lat1
+    delta_lon = math.radians(end[0] - start[0])
+    haversine = (
+        math.sin(delta_lat / 2.0) ** 2
+        + math.cos(lat1) * math.cos(lat2) * math.sin(delta_lon / 2.0) ** 2
+    )
+    return 2.0 * earth_radius_m * math.asin(min(1.0, math.sqrt(haversine)))
+
+
+def _bearing_degrees(start, end):
+    lat1, lat2 = math.radians(start[1]), math.radians(end[1])
+    delta_lon = math.radians(end[0] - start[0])
+    y = math.sin(delta_lon) * math.cos(lat2)
+    x = math.cos(lat1) * math.sin(lat2) - (
+        math.sin(lat1) * math.cos(lat2) * math.cos(delta_lon)
+    )
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
 
 
 class Engine:
@@ -187,28 +301,80 @@ class Engine:
         else:
             raise ValueError("station_mode must be 'synthetic' or 'osm'.")
         self.entities = [s["entity_id"] for s in self.sites]
+        self.operating_mode = getattr(
+            model, "operating_mode", "exploratory_out_of_domain"
+        )
+        self.model_metadata = (
+            model.public_metadata()
+            if hasattr(model, "public_metadata")
+            else {
+                "model_name": "Hurdle-XGBoost",
+                "training_data_source": getattr(model, "data_source", "unknown"),
+                "operating_mode": self.operating_mode,
+                "target_contract_status": "unknown",
+                "domain_shift_warning": (
+                    "Exploratory out-of-domain inference only; target contract "
+                    "has not been verified."
+                ),
+            }
+        )
+        if station_mode == "synthetic":
+            warmup = generate_synthetic_warmup(
+                self.entities, seed=WARMUP_SEED
+            )
+            warmup_hourly = warmup.hourly
+            warmup_sessions = warmup.sessions
+            expanding_state = None
+            self.geography["warmup"] = warmup.metadata
         self.by_entity = {}
         self.station_xy = {}
         for s in self.stations:
             self.by_entity.setdefault(s["entity_id"], []).append(s)
             self.station_xy[s["id"]] = (s["lon"], s["lat"])
-        self.mappo = MAPPOController(self.stations)
+        statistics = (
+            model.entity_statistics_provenance(self.entities)
+            if hasattr(model, "entity_statistics_provenance")
+            else {}
+        )
+        self.station_identity = {
+            str(station["id"]): {
+                "station_id": str(station["id"]),
+                "entity_id": str(station["entity_id"]),
+                "entity_statistics": statistics.get(
+                    str(station["entity_id"]),
+                    {"source": "unknown"},
+                ),
+            }
+            for station in self.stations
+        }
+        self.model_metadata["station_identity"] = self.station_identity
+        self.model_metadata["warmup"] = self.geography.get("warmup")
+        self.mappo = MAPPOController(
+            self.stations, model_metadata=self.model_metadata
+        )
         if tuple(self.mappo.station_ids) != tuple(s["id"] for s in self.stations):
             raise ValueError("MAPPO agent IDs must exactly match map station IDs.")
-        self.allocation_strategy = "proportional"
+        self.allocation_strategy = "mappo"
         self._pending_allocation_action = None
         self._pending_allocation_forecast = None
         self._pending_strategy_metrics = None
+        self.completed_status = {
+            "available": False,
+            "state": "waiting",
+            "strategy": self.allocation_strategy,
+            "time_step": None,
+        }
         self._strategy_history = []
 
         self.buffer = FeatureBuffer(
             self.entities, source_dataset=source_dataset, region=region
         )
-        if expanding_state is None:
+        if expanding_state is None and station_mode != "synthetic":
             expanding_state = model.meta.get("expanding_state")
         if warmup_hourly is not None and len(warmup_hourly):
             self.buffer.warm(warmup_hourly, warmup_sessions,
                              prior=expanding_state)
+        self.warmup_sessions = warmup_sessions
 
         last = self.buffer.last_hour()
         self.now = (last + pd.Timedelta(hours=1)) if last is not None \
@@ -226,23 +392,61 @@ class Engine:
             )
             self.initial_mappo_frame["forecast_hour"] = self.now.isoformat()
 
-        # Real street routing when the cached road graph is available; the
-        # approximated path is kept as a fallback so the simulation still runs
-        # without it (build it with: python3 -m sim.roads).
-        self.road = RoadNetwork.load() if self.dataset == "paris" else None
-        self.routed = self.road is not None
-        # A fixed pool of origins keeps the router's cache hot: the same
-        # (origin, station) pairs recur instead of every trip being unique.
-        self.origins = [
-            [self.centre[0] + r * math.cos(a), self.centre[1] + r * math.sin(a) * 0.7]
-            for a, r in ((i * 2 * math.pi / 24, 0.030 + 0.055 * ((i % 3) / 2.0))
-                         for i in range(24))
-        ]
+        cached_road = RoadNetwork.load() if self.dataset == "paris" else None
+        self.synthetic_road = RoadNetwork.synthetic(self.stations, seed=seed)
+        self.road = cached_road or self.synthetic_road
+        self.routing_mode = self.road.routing_mode
+        self.routed = self.routing_mode == "osm_cached"
+        station_lons = [float(station["lon"]) for station in self.stations]
+        station_lats = [float(station["lat"]) for station in self.stations]
+        self.origins = self.road.origin_points((
+            min(station_lons) - 0.025,
+            min(station_lats) - 0.02,
+            max(station_lons) + 0.025,
+            max(station_lats) + 0.02,
+        ))
+        if not self.origins:
+            self.origins = self.synthetic_road.origin_points()
+        self.infrastructure = SyntheticInfrastructure(
+            self.stations, self.road,
+            station_source=self.geography["station_source"],
+        )
+        self.station_points = {
+            str(station["id"]): max(1, int(station.get("n_points") or 1))
+            for station in self.stations
+        }
+        self.station_point_sources = {
+            str(station["id"]): (
+                "station_metadata"
+                if station.get("n_points")
+                else "estimated_default_1_port"
+            )
+            for station in self.stations
+        }
+        self.station_power_kw = {
+            str(station["id"]): (
+                float(station["rated_kw"])
+                if station.get("rated_kw") is not None else 7.4
+            )
+            for station in self.stations
+        }
+        self.station_power_sources = {
+            str(station["id"]): (
+                "station_metadata"
+                if station.get("rated_kw") is not None
+                else "estimated_default_7.4_kw_per_port"
+            )
+            for station in self.stations
+        }
+        self.station_queues = {
+            station_id: deque() for station_id in self.station_points
+        }
         self.vehicles = {}
         self.pending = deque()
         self.active = []            # sessions still charging
         self.hour_sessions = []     # sessions that connected in the current hour
         self.vid = 0
+        self._routes_dirty = False
 
         # one entry per site per hour, so the cap is scaled by site count
         self.history = deque(maxlen=METRIC_WINDOW * len(self.entities))
@@ -258,39 +462,55 @@ class Engine:
 
     def set_allocation_strategy(self, strategy):
         strategy_name = str(strategy).strip().lower()
-        if strategy_name not in {"proportional", "mappo"}:
-            raise ValueError("allocation strategy must be 'proportional' or 'mappo'.")
+        if strategy_name != "mappo":
+            raise ValueError("The only supported allocation strategy is 'mappo'.")
         self.allocation_strategy = strategy_name
+        self.mappo.reset()
         self._pending_allocation_action = None
         self._pending_allocation_forecast = None
         self._pending_strategy_metrics = None
+        self.completed_status = {
+            "available": False,
+            "state": "waiting",
+            "strategy": self.allocation_strategy,
+            "time_step": None,
+        }
+        self.last_frame = None
         return self.allocation_strategy
 
-    def _allocation_action(self, actual_by_station, forecast_by_station):
-        capacities = self.mappo.capacities
-        renewable_available = self.mappo.environment.renewable_available
-        grid_capacity = self.mappo.environment.grid_capacity
-        current_grid_load = self.mappo.environment.current_grid_load
-        if self.allocation_strategy == "proportional":
-            return proportional_allocation(
-                forecast_by_station,
-                station_capacities=capacities,
-                renewable_available=renewable_available,
-                grid_capacity=grid_capacity,
-                current_grid_load=current_grid_load,
-            )
+    def _allocation_action(
+        self, actual_by_station, forecast_by_station, renewable_available=None
+    ):
         if self.allocation_strategy == "mappo":
-            return self.mappo.plan_action(actual_by_station, forecast_by_station)
+            try:
+                available = (
+                    self.infrastructure.generation(
+                        self.hour_start + pd.Timedelta(hours=1)
+                    )["renewable_generation_kwh"]
+                    if renewable_available is None else renewable_available
+                )
+                return self.mappo.plan_action(
+                    actual_by_station,
+                    forecast_by_station,
+                    renewable_available=available,
+                )
+            except Exception as exc:
+                raise MAPPOInferenceError(
+                    f"MAPPO inference failed: {exc}"
+                ) from exc
         raise ValueError(f"Unsupported allocation strategy: {self.allocation_strategy!r}")
 
     def _execute_strategy_step(self, actual_by_station, forecast_by_station):
+        generation = self.infrastructure.generation(self.hour_start)
+        next_generation = self.infrastructure.generation(
+            self.hour_start + pd.Timedelta(hours=1)
+        )
         if self._pending_allocation_action is None:
-            self.mappo.environment.reset(
+            action = self._allocation_action(
                 actual_by_station,
                 forecast_by_station,
-                forecast_source="model",
+                next_generation["renewable_generation_kwh"],
             )
-            action = self._allocation_action(actual_by_station, forecast_by_station)
             self._pending_allocation_action = action
             self._pending_allocation_forecast = dict(forecast_by_station)
             self._pending_strategy_metrics = {
@@ -302,6 +522,12 @@ class Engine:
                 "renewable_utilization": 0.0,
                 "global_reward": 0.0,
             }
+            self.completed_status = {
+                "available": False,
+                "state": "waiting",
+                "strategy": self.allocation_strategy,
+                "time_step": None,
+            }
             return action, self._pending_strategy_metrics
 
         rewards, _, info = self.mappo.environment.step(
@@ -309,12 +535,13 @@ class Engine:
             self._pending_allocation_forecast,
             lambda: dict(actual_by_station),
             forecast_source="model",
+            renewable_available_next=next_generation[
+                "renewable_generation_kwh"
+            ],
         )
-        action = self._allocation_action(actual_by_station, forecast_by_station)
-        self._pending_allocation_action = action
-        self._pending_allocation_forecast = dict(forecast_by_station)
-        self._pending_strategy_metrics = {
+        metrics = {
             "strategy": self.allocation_strategy,
+            "time_step": int(info["time_step"]),
             "actual_energy_served": float(info["actual_energy_served"]),
             "actual_unserved": float(info["actual_unserved"]),
             "renewable_used": float(info["renewable_used"]),
@@ -326,15 +553,52 @@ class Engine:
             "global_reward": float(sum(rewards.values())),
             "reward_components": info.get("reward_components", {}),
             "allocations": info.get("allocations", {}),
+            "station_energy": {
+                station_id: {
+                    "actual_demand": float(info["actual_demand_next"][station_id]),
+                    "energy_served": float(
+                        info["actual_energy_served_by_station"][station_id]
+                    ),
+                    "unserved_energy": float(
+                        info["actual_unserved_by_station"][station_id]
+                    ),
+                    "renewable_used": float(
+                        info["renewable_used_by_station"][station_id]
+                    ),
+                    "grid_used": float(info["grid_used_by_station"][station_id]),
+                    "capacity_kw": float(self.mappo.capacities[station_id]),
+                    "port_count": self.station_points[station_id],
+                }
+                for station_id in self.mappo.station_ids
+            },
+            "generation": generation,
             "forecast": dict(forecast_by_station),
             "actual_demand": dict(actual_by_station),
         }
-        return action, self._pending_strategy_metrics
+        metrics["feeder_flows"] = self.infrastructure.hourly_feeder_flows(
+            metrics["station_energy"], generation
+        )
+        self._pending_strategy_metrics = metrics
+        self.completed_status = {
+            "available": True,
+            "state": "completed",
+            "strategy": self.allocation_strategy,
+            "time_step": int(info["time_step"]),
+        }
+        action = self._allocation_action(
+            actual_by_station,
+            forecast_by_station,
+            next_generation["renewable_generation_kwh"],
+        )
+        self._pending_allocation_action = action
+        self._pending_allocation_forecast = dict(forecast_by_station)
+        return action, metrics
 
     # ---------- arrivals ----------
 
     def _schedule_hour(self, hour):
         local = hour.tz_convert(self.timezone)
+        scheduled = []
         for site in self.sites:
             e = site["entity_id"]
             if self.demand_profile is not None:
@@ -348,9 +612,31 @@ class Engine:
                 )
             n = self.rng.poisson(lam)
             for _ in range(n):
-                arrive = hour + pd.Timedelta(minutes=float(self.rng.uniform(0, 60)))
-                travel = float(self.rng.uniform(20, 50))
-                self.pending.append((arrive - pd.Timedelta(minutes=travel), arrive, e))
+                requested_arrival = hour + pd.Timedelta(
+                    minutes=float(self.rng.uniform(0, 60))
+                )
+                station = self.by_entity[e][
+                    self.rng.integers(len(self.by_entity[e]))
+                ]
+                origin = self._outer_point()
+                path = self._path(origin, [station["lon"], station["lat"]])
+                speed_kph = float(self.rng.uniform(*TRIP_SPEED_KPH))
+                travel_seconds = max(
+                    1.0,
+                    sum(_distance_m(a, b) for a, b in zip(path, path[1:]))
+                    / (speed_kph / 3.6),
+                )
+                depart = requested_arrival - pd.Timedelta(seconds=travel_seconds)
+                arrive = requested_arrival
+                if depart < self.now:
+                    depart = self.now
+                    arrive = depart + pd.Timedelta(seconds=travel_seconds)
+                scheduled.append(
+                    (depart, arrive, e, station, path, speed_kph)
+                )
+        self.pending = deque(sorted(
+            [*self.pending, *scheduled], key=lambda trip: trip[0]
+        ))
 
     def _distribute_profile_demand(self, profile_demand):
         capacities = self.mappo.capacities
@@ -386,37 +672,46 @@ class Engine:
             str(entity): float(value)
             for entity, value in zip(next_rows["entity_id"], prediction)
         }
+        self._next_forecast_timestamp = pd.Timestamp(
+            pd.to_datetime(next_rows["hour"], utc=True).max()
+        )
+        self.model_metadata["forecast_timestamp"] = (
+            self._next_forecast_timestamp.isoformat()
+        )
         return self._distribute_profile_demand(by_entity)
 
     def _outer_point(self):
         return list(self.origins[self.rng.integers(len(self.origins))])
 
     def _path(self, origin, dest):
-        """Street route when the road graph is loaded, approximation otherwise."""
+        """Use cached roads or the connected deterministic synthetic graph."""
         if self.road is not None:
             r = self.road.route(tuple(origin), tuple(dest))
-            if r and len(r) > 2:
+            if r and len(r) > 1:
                 return r
-        return _street_path(self.rng, list(origin), list(dest))
+        fallback = self.synthetic_road.route(tuple(origin), tuple(dest))
+        if fallback and len(fallback) > 1:
+            return fallback
+        raise RuntimeError("No connected synthetic route exists for this trip.")
 
     def _spawn_departure(self, session):
-        """A finished session drives away, so the map reflects the whole fleet
-        rather than only the vehicles arriving."""
+        """Continue the same vehicle on its outbound trip after charging."""
         xy = self.station_xy.get(session.station_id)
         if xy is None:
-            return
-        travel = float(self.rng.uniform(20, 50))
-        self.vid += 1
-        v = Vehicle(f"o{self.vid}",
-                    self._path(list(xy), self._outer_point()),
-                    self.now, self.now + pd.Timedelta(minutes=travel),
-                    session.station_id, session.entity_id, None, kind="out")
-        self.vehicles[v.id] = v
+            raise RuntimeError(
+                f"Station {session.station_id} has no route coordinates."
+            )
+        vehicle = self.vehicles.get(session.vehicle_id)
+        if vehicle is None:
+            raise RuntimeError(
+                f"Charging session {session.station_id} has no associated vehicle."
+            )
+        path = self._path(list(xy), self._outer_point())
+        speed_kph = float(self.rng.uniform(*TRIP_SPEED_KPH))
+        vehicle.start_departure(path, self.now, speed_kph)
+        self._routes_dirty = True
 
-    def _spawn(self, depart, arrive, entity):
-        station = self.by_entity[entity][self.rng.integers(len(self.by_entity[entity]))]
-        origin = self._outer_point()
-        dest = [station["lon"], station["lat"]]
+    def _spawn(self, depart, arrive, entity, station, path, speed_kph):
 
         if self.demand_profile is not None:
             local = arrive.tz_convert(self.timezone)
@@ -429,9 +724,13 @@ class Engine:
                           arrive + pd.Timedelta(hours=dur_h), energy)
 
         self.vid += 1
-        v = Vehicle(f"v{self.vid}", self._path(origin, dest),
-                    depart, arrive, station["id"], entity, session)
+        v = Vehicle(
+            f"v{self.vid}", path, depart, station["id"], entity, session,
+            speed_kph,
+        )
+        session.vehicle_id = v.id
         self.vehicles[v.id] = v
+        self._routes_dirty = True
 
     # ---------- clock ----------
 
@@ -449,18 +748,83 @@ class Engine:
 
     def _drain(self):
         while self.pending and self.pending[0][0] <= self.now:
-            depart, arrive, entity = self.pending.popleft()
-            self._spawn(depart, arrive, entity)
-        done = [vid for vid, v in self.vehicles.items() if v.arrive <= self.now]
+            self._spawn(*self.pending.popleft())
+        done = [
+            vid for vid, vehicle in self.vehicles.items()
+            if vehicle.state in {"approaching", "arriving", "departing"}
+            and vehicle.arrive <= self.now
+        ]
         for vid in done:
-            v = self.vehicles.pop(vid)
-            if v.session is not None:          # inbound: plug in
-                self.active.append(v.session)
-                self.hour_sessions.append(v.session)
+            vehicle = self.vehicles[vid]
+            if vehicle.state == "departing":
+                del self.vehicles[vid]
+                self._routes_dirty = True
+                continue
+            session = vehicle.session
+            if session is None:
+                raise RuntimeError(
+                    f"Arriving vehicle {vehicle.id} has no charging session."
+                )
+            vehicle.state = "queued"
+            vehicle.progress_m = vehicle.route_length_m
+            self.station_queues[session.station_id].append(session)
+            self._routes_dirty = True
         for s in self.active:                  # finished charging: drive away
             if not s.departed and s.end <= self.now:
                 s.departed = True
                 self._spawn_departure(s)
+        self._start_queued_sessions()
+
+    def _start_queued_sessions(self):
+        for station_id, queue in self.station_queues.items():
+            occupied = sum(
+                session.station_id == station_id and session.connect <= self.now < session.end
+                for session in self.active
+            )
+            available = max(self.station_points[station_id] - occupied, 0)
+            for _ in range(available):
+                if not queue:
+                    break
+                session = queue.popleft()
+                session.start(self.now)
+                self.active.append(session)
+                self.hour_sessions.append(session)
+                vehicle = self.vehicles.get(session.vehicle_id)
+                if vehicle is None:
+                    raise RuntimeError(
+                        f"Queued session {station_id} has no associated vehicle."
+                    )
+                vehicle.start_charging(session.end)
+                self._routes_dirty = True
+
+    def station_port_status(self):
+        status = {}
+        for station_id, port_count in self.station_points.items():
+            occupied = sum(
+                session.station_id == station_id
+                and session.connect <= self.now < session.end
+                for session in self.active
+            )
+            available = max(port_count - occupied, 0)
+            power_per_port = getattr(self, "station_power_kw", {}).get(
+                station_id, 7.4
+            )
+            status[station_id] = {
+                "port_count": port_count,
+                "occupied_ports": min(occupied, port_count),
+                "available_ports": available,
+                "queued_vehicles": len(self.station_queues[station_id]),
+                "port_count_source": getattr(
+                    self, "station_point_sources", {}
+                ).get(station_id, "estimated_default_1_port"),
+                "port_power_kw": power_per_port,
+                "port_power_source": getattr(
+                    self, "station_power_sources", {}
+                ).get(station_id, "estimated_default_7.4_kw_per_port"),
+                "capacity_kw": power_per_port * port_count,
+                "available_power_kw": power_per_port * available,
+            }
+        return status
 
     def _close_hour(self):
         h0, h1 = self.hour_start, self.hour_start + pd.Timedelta(hours=1)
@@ -490,10 +854,21 @@ class Engine:
                 probs[e] = float(pr[i])
 
         forecast_by_station = self._forecast_next_station_demand()
-        strategy_action, strategy_step = self._execute_strategy_step(
-            actual_by_station,
-            forecast_by_station,
-        )
+        inference_error = None
+        try:
+            strategy_action, strategy_step = self._execute_strategy_step(
+                actual_by_station,
+                forecast_by_station,
+            )
+        except MAPPOInferenceError as exc:
+            if (
+                not self.completed_status["available"]
+                or self._pending_strategy_metrics is None
+            ):
+                raise
+            inference_error = exc
+            strategy_action = {}
+            strategy_step = self._pending_strategy_metrics
         mappo_frame = {
             "station_count": len(self.mappo.station_ids),
             "station_ids": list(self.mappo.station_ids),
@@ -522,10 +897,14 @@ class Engine:
                 for station in self.mappo.station_ids
             },
             "renewable_utilization": strategy_step.get("renewable_utilization"),
+            "generation": self.infrastructure.generation(h1),
             "completed_step": strategy_step,
             "controller": self.allocation_strategy,
             "strategy": self.allocation_strategy,
             "forecast_hour": h1.isoformat(),
+            "forecast_timestamp": h1.isoformat(),
+            "model_metadata": self.model_metadata,
+            "station_identity": self.station_identity,
         }
 
         site_frames = []
@@ -577,6 +956,10 @@ class Engine:
             "n_active_sessions": len(self.active),
             "station_source": self.geography["station_source"],
             "demand_source": self.geography["demand_source"],
+            "routing_mode": self.routing_mode,
+            "model_metadata": self.model_metadata,
+            "station_identity": self.station_identity,
+            "forecast_timestamp": h1.isoformat(),
             "controller": self.allocation_strategy,
             "strategy": self.allocation_strategy,
             "allocation": {
@@ -584,42 +967,81 @@ class Engine:
                 "action": strategy_action,
                 "metrics": strategy_step,
             },
+            "completed_status": dict(self.completed_status),
+            "port_status": self.station_port_status(),
             "mappo": mappo_frame,
         }
+        if inference_error is not None:
+            inference_error.completed_frame = self.last_frame
+            raise inference_error
         return self.last_frame
 
     # ---------- fast channel ----------
 
     def positions(self):
-        # Route lines change only when a vehicle spawns or finishes, so they go
-        # out at 1 Hz while positions stream at 10 Hz. Sending both every frame
-        # is ~128 KB/s of geometry that nobody can see change.
         self.frame += 1
-        send_routes = (self.frame % 10 == 1)
+        send_routes = self._routes_dirty or (self.frame % 10 == 1)
 
-        moving, routes = [], []
+        moving = []
         for v in self.vehicles.values():
-            lon, lat = v.position(self.now)
-            moving.append({"id": v.id, "lon": round(lon, 6), "lat": round(lat, 6),
-                           "e": v.entity_id, "k": v.kind})
-            if send_routes:
-                routes.append(_thin(v.path))
+            if v.state == "queued":
+                continue
+            position, progress_m, bearing = v.pose(self.now)
+            lon, lat = position
+            moving.append({
+                "id": v.id,
+                "lon": round(lon, 6),
+                "lat": round(lat, 6),
+                "e": v.entity_id,
+                "k": v.kind,
+                "state": v.state,
+                "station_id": v.station,
+                "speed_kph": round(v.speed_kph, 3),
+                "bearing": round(bearing, 3),
+                "route_progress": round(progress_m, 3),
+                "route_length": round(v.route_length_m, 3),
+                "progress_fraction": (
+                    round(progress_m / v.route_length_m, 6)
+                    if v.route_length_m > 0 else 1.0
+                ),
+                "route_version": v.route_version,
+            })
 
         charging = []
         for s in self.active:
             xy = self.station_xy.get(s.station_id)
             if xy and s.connect <= self.now < s.end:
                 charging.append({"lon": round(xy[0], 6), "lat": round(xy[1], 6),
-                                 "e": s.entity_id})
+                                 "e": s.entity_id, "station_id": s.station_id})
+        queued = [
+            {"station_id": station_id, "count": len(queue)}
+            for station_id, queue in self.station_queues.items()
+            if queue
+        ]
         frame = {"type": "positions", "sim_time": self.now.isoformat(),
                  "vehicles": moving, "charging": charging,
-                 "n_charging": len(charging)}
+                 "queued": queued,
+                 "port_status": self.station_port_status(),
+                 "n_moving": sum(
+                     v.state not in {"charging", "queued"}
+                     for v in self.vehicles.values()
+                 ),
+                 "n_charging": len(charging),
+                 "n_queued": sum(row["count"] for row in queued)}
         if send_routes:
-            frame["routes"] = routes
+            moving_vehicles = [
+                vehicle for vehicle in self.vehicles.values()
+                if vehicle.state not in {"charging", "queued"}
+            ]
+            frame["routes"] = [_thin(vehicle.path) for vehicle in moving_vehicles]
+            frame["route_vehicle_ids"] = [
+                vehicle.id for vehicle in moving_vehicles
+            ]
+            self._routes_dirty = False
         return frame
 
 
-def _thin(path, max_pts=36):
+def _thin(path, max_pts=120):
     """Reduce a route to at most max_pts points for transmission."""
     n = len(path)
     if n <= max_pts:

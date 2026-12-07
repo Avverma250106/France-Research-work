@@ -21,7 +21,7 @@ from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDiscon
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .engine import Engine, SIM_HOUR_WALL_SECONDS
+from .engine import Engine, MAPPOInferenceError, SIM_HOUR_WALL_SECONDS
 from .model_service import ModelService
 from .station_provider import DATASET_CONFIG
 from marl.config import MAX_STATIONS
@@ -34,15 +34,12 @@ MAX_TICK_ERRORS = 20  # consecutive failures before the loop gives up
 
 state = {"engine": None, "model": None, "clients": set(), "task": None,
          "status": "starting", "error": None, "tick_errors": 0,
-         "allocation_strategy": "proportional"}
+         "allocation_strategy": "mappo"}
 location_switch_lock = asyncio.Lock()
 
 
-def _engine_for(model, dataset, station_mode="osm"):
+def _engine_for(model, dataset, station_mode="synthetic"):
     wh = ws = None
-    if station_mode == "synthetic" and (ART / "warmup_hourly.parquet").exists():
-        wh = pd.read_parquet(ART / "warmup_hourly.parquet")
-        ws = pd.read_parquet(ART / "warmup_sessions.parquet")
     station_cache = os.environ.get("SIM_STATION_CACHE")
     refresh_stations = os.environ.get("SIM_STATION_REFRESH", "").strip().lower()
     if refresh_stations not in {"", "0", "1", "false", "true", "no", "yes"}:
@@ -70,7 +67,7 @@ def _engine_for(model, dataset, station_mode="osm"):
 
 def _boot():
     model = ModelService()
-    station_mode = os.environ.get("SIM_STATION_MODE", "osm").strip().lower()
+    station_mode = os.environ.get("SIM_STATION_MODE", "synthetic").strip().lower()
     dataset = os.environ.get("SIM_DATASET", "paris").strip().lower()
     return model, _engine_for(model, dataset, station_mode)
 
@@ -86,7 +83,72 @@ async def _broadcast(payload):
 
 
 def _select_strategy(engine):
-    return getattr(engine, "allocation_strategy", "proportional")
+    return getattr(engine, "allocation_strategy", "mappo")
+
+
+def _public_completed_status(engine):
+    status = getattr(engine, "completed_status", None)
+    if isinstance(status, dict):
+        return dict(status)
+    return {
+        "available": False,
+        "state": "waiting",
+        "strategy": _select_strategy(engine),
+        "time_step": None,
+    }
+
+
+def _public_infrastructure(engine):
+    infrastructure = getattr(engine, "infrastructure", None)
+    if infrastructure is None:
+        return None
+    return infrastructure.static_payload()
+
+
+def _public_station_capacity(engine):
+    controller = getattr(engine, "mappo", None)
+    return {
+        "station_capacity_kw": dict(getattr(controller, "capacities", {})),
+        "station_capacity_source": dict(
+            getattr(controller, "capacity_sources", {})
+        ),
+    }
+
+
+def _public_port_status(engine):
+    get_status = getattr(engine, "station_port_status", None)
+    return get_status() if callable(get_status) else {}
+
+
+def _public_model_metadata(engine, model=None):
+    if hasattr(engine, "model_metadata"):
+        metadata = dict(engine.model_metadata)
+    elif model is not None and hasattr(model, "public_metadata"):
+        metadata = dict(model.public_metadata())
+    else:
+        metadata = {
+            "model_name": "unknown",
+            "training_data_source": getattr(model, "data_source", "unknown"),
+            "operating_mode": getattr(
+                model, "operating_mode", "exploratory_out_of_domain"
+            ),
+            "target_contract_status": getattr(
+                model, "target_contract_status", "unknown"
+            ),
+            "domain_shift_warning": (
+                "Model provenance is incomplete; outputs are not validated "
+                "forecasts."
+            ),
+        }
+    timestamp = getattr(
+        engine, "_next_forecast_timestamp", getattr(engine, "now", None)
+    )
+    metadata["forecast_timestamp"] = (
+        pd.Timestamp(timestamp).isoformat() if timestamp is not None else None
+    )
+    metadata["station_identity"] = getattr(engine, "station_identity", {})
+    metadata["warmup"] = getattr(engine, "geography", {}).get("warmup")
+    return metadata
 
 
 async def _loop():
@@ -100,19 +162,37 @@ async def _loop():
         try:
             engine = state["engine"]
             hour_frame = engine.advance(TICK)
+            recovered = state["tick_errors"] > 0
             state["tick_errors"] = 0
             state["status"] = "running"
+            state["error"] = None
             if state["clients"]:
+                if recovered:
+                    await _broadcast({"type": "status", "status": "running"})
                 await _broadcast(engine.positions())
                 if hour_frame is not None:
                     await _broadcast(hour_frame)
         except asyncio.CancelledError:
             raise
+        except MAPPOInferenceError as exc:
+            state["tick_errors"] += 1
+            state["error"] = str(exc)
+            state["status"] = "failed"
+            log.error("simulation stopped after MAPPO inference failure\n%s",
+                      traceback.format_exc())
+            if exc.completed_frame is not None and state["clients"]:
+                await _broadcast(engine.positions())
+                await _broadcast(exc.completed_frame)
+            await _broadcast({"type": "error", "message": state["error"]})
+            return
         except Exception as exc:
             state["tick_errors"] += 1
             state["error"] = f"{type(exc).__name__}: {exc}"
+            state["status"] = "degraded"
             log.error("simulation tick failed (%d/%d)\n%s",
                       state["tick_errors"], MAX_TICK_ERRORS, traceback.format_exc())
+            if state["tick_errors"] == 1:
+                await _broadcast({"type": "error", "message": state["error"]})
             if state["tick_errors"] >= MAX_TICK_ERRORS:
                 state["status"] = "failed"
                 await _broadcast({"type": "error", "message": state["error"]})
@@ -151,7 +231,12 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 @app.get("/")
 async def index():
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(STATIC / "twin.html")
+
+
+@app.get("/twin")
+async def digital_twin():
+    return FileResponse(STATIC / "twin.html")
 
 
 @app.get("/favicon.ico")
@@ -172,6 +257,7 @@ async def health():
         "vehicles": len(engine.vehicles) if engine else 0,
         "charging": len(engine.active) if engine else 0,
         "data_source": state["model"].data_source if state["model"] else None,
+        "completed_status": _public_completed_status(engine) if engine else None,
     })
 
 
@@ -183,6 +269,7 @@ async def meta():
     m = model.meta
     return JSONResponse({
         "data_source": model.data_source,
+        "model_metadata": _public_model_metadata(engine, model),
         "sites": engine.sites,
         "stations": engine.stations,
         "geography": engine.geography,
@@ -191,15 +278,20 @@ async def meta():
         "station_count": len(engine.stations),
         "station_ids": [station["id"] for station in engine.stations],
         "agent_ids": list(engine.mappo.station_ids),
+        **_public_station_capacity(engine),
+        "port_status": _public_port_status(engine),
         "station_source": engine.geography["station_source"],
         "demand_source": engine.geography["demand_source"],
         "controller": engine.allocation_strategy,
         "allocation_strategy": engine.allocation_strategy,
+        "completed_status": _public_completed_status(engine),
         "n_features": m.get("n_features"),
         "offline_metrics": m.get("metrics", {}),
         "n_sessions_trained": m.get("n_sessions"),
         "sim_hour_wall_seconds": SIM_HOUR_WALL_SECONDS,
         "routed": engine.routed,
+        "routing_mode": getattr(engine, "routing_mode", None),
+        "infrastructure": _public_infrastructure(engine),
     })
 
 
@@ -208,7 +300,11 @@ async def station_datasets(mode: str | None = None):
     engine = state["engine"]
     mode = str(
         mode
-        or (engine.station_mode if engine else os.environ.get("SIM_STATION_MODE", "osm"))
+        or (
+            engine.station_mode
+            if engine
+            else os.environ.get("SIM_STATION_MODE", "synthetic")
+        )
     ).strip().lower()
     if mode not in {"osm", "synthetic"}:
         raise HTTPException(status_code=422, detail="mode must be 'osm' or 'synthetic'.")
@@ -247,10 +343,10 @@ async def select_allocation_strategy(payload: dict):
     if engine is None:
         raise HTTPException(status_code=503, detail="The simulation engine is not available.")
     strategy = str(payload.get("strategy", "")).strip().lower()
-    if strategy not in {"proportional", "mappo"}:
+    if strategy != "mappo":
         raise HTTPException(
             status_code=422,
-            detail="Strategy must be either 'proportional' or 'mappo'.",
+            detail="The only supported allocation strategy is 'mappo'.",
         )
     engine.set_allocation_strategy(strategy)
     msg = {
@@ -258,6 +354,7 @@ async def select_allocation_strategy(payload: dict):
         "strategy": engine.allocation_strategy,
         "controller": engine.allocation_strategy,
         "allocation_strategy": engine.allocation_strategy,
+        "completed_status": _public_completed_status(engine),
     }
     result = _broadcast(msg)
     if inspect.isawaitable(result):
@@ -266,14 +363,24 @@ async def select_allocation_strategy(payload: dict):
         "strategy": engine.allocation_strategy,
         "controller": engine.allocation_strategy,
         "allocation_strategy": engine.allocation_strategy,
-        "available": ["proportional", "mappo"],
+        "available": ["mappo"],
+        "completed_status": _public_completed_status(engine),
     })
 
 
 @app.post("/api/station-dataset")
 async def select_station_dataset(payload: dict):
     dataset = str(payload.get("dataset", "")).strip().lower()
-    mode = str(payload.get("mode", "osm")).strip().lower()
+    default_mode = (
+        getattr(
+            state["engine"],
+            "station_mode",
+            os.environ.get("SIM_STATION_MODE", "synthetic"),
+        )
+        if state["engine"] is not None
+        else os.environ.get("SIM_STATION_MODE", "synthetic")
+    )
+    mode = str(payload.get("mode", default_mode)).strip().lower()
     if dataset not in DATASET_CONFIG:
         raise HTTPException(
             status_code=422,
@@ -312,14 +419,22 @@ async def select_station_dataset(payload: dict):
             "stations": new_engine.stations,
             "geography": new_engine.geography,
             "data_source": state["model"].data_source,
+            "model_metadata": _public_model_metadata(new_engine, state["model"]),
             "station_count": len(new_engine.stations),
             "station_ids": [station["id"] for station in new_engine.stations],
             "agent_ids": list(new_engine.mappo.station_ids),
+            **_public_station_capacity(new_engine),
+            "port_status": _public_port_status(new_engine),
             "sim_hour_wall_seconds": SIM_HOUR_WALL_SECONDS,
             "routed": new_engine.routed,
+            "routing_mode": getattr(new_engine, "routing_mode", None),
+            "infrastructure": _public_infrastructure(new_engine),
             "strategy": _select_strategy(new_engine),
             "controller": _select_strategy(new_engine),
             "allocation_strategy": _select_strategy(new_engine),
+            "simulation_status": state["status"],
+            "error": state["error"],
+            "completed_status": _public_completed_status(new_engine),
         }
         await _broadcast(hello)
     return JSONResponse({
@@ -329,6 +444,8 @@ async def select_station_dataset(payload: dict):
         "station_count": len(new_engine.stations),
         "station_ids": [station["id"] for station in new_engine.stations],
         "agent_ids": list(new_engine.mappo.station_ids),
+        "model_metadata": _public_model_metadata(new_engine, state["model"]),
+        "completed_status": _public_completed_status(new_engine),
     })
 
 
@@ -352,14 +469,22 @@ async def ws_endpoint(ws: WebSocket):
             "stations": engine.stations,
             "geography": engine.geography,
             "data_source": state["model"].data_source,
+            "model_metadata": _public_model_metadata(engine, state["model"]),
             "station_count": len(engine.stations),
             "station_ids": [station["id"] for station in engine.stations],
             "agent_ids": list(engine.mappo.station_ids),
+            **_public_station_capacity(engine),
+            "port_status": _public_port_status(engine),
             "sim_hour_wall_seconds": SIM_HOUR_WALL_SECONDS,
             "routed": engine.routed,
+            "routing_mode": getattr(engine, "routing_mode", None),
+            "infrastructure": _public_infrastructure(engine),
             "strategy": _select_strategy(engine),
             "controller": _select_strategy(engine),
             "allocation_strategy": _select_strategy(engine),
+            "simulation_status": state["status"],
+            "error": state["error"],
+            "completed_status": _public_completed_status(engine),
         }))
         if engine.last_frame:
             await ws.send_text(json.dumps(engine.last_frame))

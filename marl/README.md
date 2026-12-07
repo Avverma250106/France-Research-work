@@ -91,16 +91,17 @@ demand-proportional redistribution around station capacity limits.
 
 ## Demo and tests
 
-After generating compatible simulator artifacts:
+With the existing root model artifacts available:
 
 ```powershell
 python -m marl.demo_environment
 python -m pytest marl/tests -q
 ```
 
-The demo is a **Forecast-driven MARL environment demonstration**, not a trained
-MARL policy. It obtains model forecasts, selects a proportional action, and
-retrieves synthetic next-hour actual demand lazily after action projection.
+The demo is an **exploratory model-signal energy-management demonstration**,
+not a validated forecast or trained MAPPO policy. It selects a proportional
+action and retrieves synthetic next-hour actual demand lazily after action
+projection.
 
 ## MAPPO training
 
@@ -134,22 +135,87 @@ test, run:
 python -m pytest marl/tests/test_mappo.py -q
 ```
 
-## Existing hurdle-model forecast → MAPPO experiment
+## Exploratory existing-Hurdle inference
 
-The separate `marl.hurdle_experiment` runner loads the existing synthetic-trained
-hurdle-model artifacts and warms its causal feature buffer from the saved
-hourly/session history. It generates future demand from the same session
-arrival and charging-energy process used for the model's synthetic training
-data. Future actual demand remains hidden from the actor until after its action;
-evaluation replays each MAPPO forecast path for the proportional baseline.
-This experiment uses the six Paris demo entities supported by the saved model
-and writes to a separate `artifacts/marl/hurdle_mappo/` directory.
+The simulator can load the existing real-trained Hurdle-XGBoost artifacts in
+`exploratory_out_of_domain` mode without changing their weights or metadata.
+The saved target contract is absent and is reported as `unknown`; output values
+must not be described as validated T+1 forecasts or real-world validation.
+`validated_forecast` mode is rejected unless artifact metadata independently
+marks the forecast target contract as verified.
 
-The planned training command is:
+Synthetic Paris keeps the six original station/entity IDs. A fixed seed (2026)
+generates 336 contiguous synthetic warm-up hours and corresponding sessions,
+ending before the evaluation interval. This history is not read from the root
+real-data warm-up files. Since these station entities are absent from the
+training statistics, every station explicitly reports use of global fallback
+statistics rather than station-specific statistics. The feature pipeline pins
+the saved training category vocabulary so Paris and France indicators retain
+their correct values for a single-category inference batch.
+
+The Digital Twin passes these model outputs into the existing six-agent MAPPO
+runtime for allocation. MAPPO weights, the independent proportional baseline,
+environment constraints, and reward calculations remain unchanged.
+The API and WebSocket frames expose the operating mode, target-contract status,
+domain-shift warning, station/entity mapping, statistics provenance, and
+forecast timestamp. The dashboard labels the outputs as exploratory.
+
+`marl.hurdle_experiment` remains a training-capable research runner; do not run
+its training CLI for this inference-only mode. The 2×2 evaluator reuses the
+existing fixed MAPPO checkpoint and records the Hurdle model's exploratory
+status and warning alongside its per-hour outputs. No significance or
+performance claim follows from plumbing tests or synthetic scenarios.
+
+## Paired 2x2 forecast/allocation evaluation
+
+`marl.factorial_experiment` runs the four controlled conditions using the
+existing deterministic MAPPO checkpoint (inference only):
+
+| Forecast | Proportional allocation | MAPPO allocation |
+|---|---|---|
+| Persistence | A | B |
+| Hurdle-XGBoost | C | D |
+
+Within each seed, held-out synthetic session scenarios are generated once and
+reused in all four cells. Each cell starts from a newly reset environment with
+the same scenario state, renewable availability, grid capacity, station
+capacities, and duration. Forecasts are produced online; scenario actuals are
+revealed only by the environment after its action is selected. The recorded
+forecast path is replayed for the paired allocation policy. Evaluation excludes
+the fixed 336-hour model warm-up.
+
+The evaluator writes per-hour/per-station, per-station, per-scenario, aggregate,
+and paired-comparison CSVs plus configuration/checkpoint hashes and learning
+diagnostic availability metadata. Confidence intervals are percentile bootstrap
+intervals; no significance test or performance claim is made. Episode reward is
+an evaluation outcome. Reward convergence and actor/critic training losses are
+not available because this command does not train or fine-tune MAPPO.
+
+Metric definitions are shared across cells: forecast bias is mean
+`forecast - actual`; WAPE is `100 * sum(abs(forecast - actual)) / sum(actual)`
+(undefined totals are blank); served percentage is `100 * served / actual`;
+renewable utilization is renewable energy used divided by the shared renewable
+availability; grid energy is actual grid energy used to serve demand; peak grid
+load is the maximum hourly total grid energy used; unserved and unused energy
+are summed kWh; episode reward is the sum of station rewards. Per-station
+renewable utilization is left undefined because the environment has a shared
+renewable pool rather than station-specific renewable budgets.
+
+Example using the existing root artifacts in the explicit exploratory mode.
+The evaluator generates its own synthetic 336-hour warm-up; it does not require
+or consume root warm-up Parquets:
 
 ```powershell
-python -m marl.hurdle_experiment --seed 42 --episodes 200 --steps-per-episode 128 --evaluation-interval 10 --evaluation-episodes 20 --output-directory artifacts/marl/hurdle_mappo
+python -m marl.factorial_experiment `
+  --checkpoint artifacts/marl/mappo_final.pt `
+  --model-artifact-directory artifacts `
+  --seeds 42,43,44 `
+  --scenarios 20 `
+  --horizon 48 `
+  --output-directory artifacts/marl/factorial_2x2
 ```
 
-This verifies experiment plumbing only; completing a run does not establish
-that MAPPO outperforms proportional allocation.
+Outputs are created in a new directory; an existing output directory is never
+overwritten. The command fails explicitly for missing/incompatible checkpoints
+or hurdle artifacts and never invokes training. Synthetic demand results are
+not real-world validation.

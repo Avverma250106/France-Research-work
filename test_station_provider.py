@@ -212,7 +212,9 @@ def test_dataset_selector_rejects_acn_and_sap_without_verified_locations():
     for dataset in ("acn", "sap"):
         with pytest.raises(HTTPException) as exc:
             asyncio.run(
-                sim_server.select_station_dataset({"dataset": dataset})
+                sim_server.select_station_dataset(
+                    {"dataset": dataset, "mode": "osm"}
+                )
             )
         assert getattr(exc.value, "status_code", None) == 422
         assert "coordinates" in str(exc.value.detail)
@@ -251,6 +253,63 @@ def test_dataset_options_mark_real_and_synthetic_availability():
     }
 
 
+def test_default_startup_uses_offline_synthetic_paris_and_preserves_six_stations(
+    monkeypatch,
+):
+    class Model:
+        meta = {}
+        data_source = "test model"
+
+    class Controller:
+        def __init__(self, controlled_stations, **_kwargs):
+            self.station_ids = tuple(station["id"] for station in controlled_stations)
+
+    monkeypatch.delenv("SIM_STATION_MODE", raising=False)
+    monkeypatch.delenv("SIM_DATASET", raising=False)
+    monkeypatch.setattr(sim_server, "ModelService", Model)
+    monkeypatch.setattr(sim_engine, "MAPPOController", Controller)
+    monkeypatch.setattr(sim_engine.RoadNetwork, "load", lambda: None)
+    monkeypatch.setattr(
+        stations,
+        "build_osm",
+        lambda *_args, **_kwargs: pytest.fail("synthetic startup must not call Overpass"),
+    )
+
+    _, engine = sim_server._boot()
+
+    expected_coordinates = {
+        "st000": (2.380444505974291, 48.85237370261682),
+        "st014": (2.3599998728181384, 48.87197520958654),
+        "st026": (2.312361121423814, 48.84680919419099),
+        "st036": (2.266329784408411, 48.87457447845974),
+        "st052": (2.295479518515355, 48.876835399885785),
+        "st061": (2.3796337110801082, 48.80641363330287),
+    }
+    assert engine.station_mode == "synthetic"
+    assert engine.geography["station_source"] == "synthetic"
+    assert engine.geography["demand_source"] == "synthetic_profile"
+    actual_coordinates = {
+        station["id"]: (station["lon"], station["lat"])
+        for station in engine.stations
+    }
+    assert set(actual_coordinates) == set(expected_coordinates)
+    for station_id, coordinates in expected_coordinates.items():
+        assert actual_coordinates[station_id] == pytest.approx(coordinates)
+
+
+def test_station_dataset_default_mode_is_synthetic_without_an_engine(monkeypatch):
+    monkeypatch.setitem(sim_server.state, "engine", None)
+    monkeypatch.delenv("SIM_STATION_MODE", raising=False)
+
+    response = asyncio.run(sim_server.station_datasets())
+
+    payload = json.loads(response.body)
+    assert payload["mode"] == "synthetic"
+    assert {item["id"]: item["available"] for item in payload["datasets"]}[
+        "paris"
+    ]
+
+
 def test_dataset_selector_replaces_engine_only_after_new_engine_is_ready(monkeypatch):
     model = type("Model", (), {"data_source": "real"})()
     existing = type("Engine", (), {"dataset": "paris"})()
@@ -274,7 +333,7 @@ def test_dataset_selector_replaces_engine_only_after_new_engine_is_ready(monkeyp
     )
 
     response = asyncio.run(
-        sim_server.select_station_dataset({"dataset": "boulder"})
+        sim_server.select_station_dataset({"dataset": "boulder", "mode": "osm"})
     )
 
     assert sim_server.state["engine"] is replacement
@@ -478,6 +537,8 @@ def test_next_hour_forecast_features_use_only_closed_hours():
 
 
 def test_saved_mappo_checkpoint_runs_with_catalog_station_ids():
+    from types import MethodType
+
     from sim.mappo_runtime import MAPPOController
     from marl.environment import OBSERVATION_FIELDS
     from marl.mappo import observations_to_array
@@ -491,6 +552,14 @@ def test_saved_mappo_checkpoint_runs_with_catalog_station_ids():
         for index in range(6)
     ]
     controller = MAPPOController(stations)
+    calls = []
+    act_local = controller.agent.act_local
+
+    def tracked_act_local(self, agent_index, local_observation, **kwargs):
+        calls.append(agent_index)
+        return act_local(agent_index, local_observation, **kwargs)
+
+    controller.agent.act_local = MethodType(tracked_act_local, controller.agent)
     station_ids = controller.station_ids
     demand = {station_id: 1.0 for station_id in station_ids}
     forecast = {station_id: 1.2 for station_id in station_ids}
@@ -506,9 +575,22 @@ def test_saved_mappo_checkpoint_runs_with_catalog_station_ids():
     assert first["station_ids"] == list(station_ids)
     assert first["agent_ids"] == list(station_ids)
     assert set(first["next_hour_plan"]) == set(station_ids)
-    assert set(second["completed_step"]["allocations"]) == set(station_ids)
+    completed = second["completed_step"]
+    assert completed["time_step"] == 1
+    assert set(completed["allocations"]) == set(station_ids)
     assert set(second["renewable_allocation"]) == set(station_ids)
     assert set(second["grid_allocation"]) == set(station_ids)
+    assert controller.agent.num_agents == 6
+    assert controller.agent.observation_size == len(OBSERVATION_FIELDS) == 6
+    assert controller.agent.action_size == 2
+    assert calls == list(range(6)) * 2
+    assert sum(
+        row["renewable"] for row in completed["allocations"].values()
+    ) <= controller.environment.config.renewable_availability + 1e-6
+    assert sum(
+        row["grid"] for row in completed["allocations"].values()
+    ) <= controller.environment.config.grid_capacity + 1e-6
+    assert completed["time_step"] == controller.environment.time_step
     assert all(
         set(action) == {"renewable", "grid"}
         for action in first["next_hour_plan"].values()
@@ -517,19 +599,136 @@ def test_saved_mappo_checkpoint_runs_with_catalog_station_ids():
 
 def test_engine_strategy_switch_resets_pending_action():
     engine = sim_engine.Engine.__new__(sim_engine.Engine)
-    engine.allocation_strategy = "proportional"
+    engine.allocation_strategy = "mappo"
+    reset_calls = []
+    engine.mappo = type(
+        "Controller", (), {"reset": lambda self: reset_calls.append(True)}
+    )()
     engine._pending_allocation_action = {"s1": {"renewable": 2.0, "grid": 1.0}}
     engine._pending_allocation_forecast = {"s1": 3.0}
-    engine._pending_strategy_metrics = {"strategy": "proportional"}
+    engine._pending_strategy_metrics = {"strategy": "mappo"}
+    engine.completed_status = {
+        "available": True,
+        "state": "completed",
+        "strategy": "mappo",
+        "time_step": 8,
+    }
+    engine.last_frame = {"type": "hour"}
 
     assert engine.set_allocation_strategy("mappo") == "mappo"
+    assert reset_calls == [True]
     assert engine._pending_allocation_action is None
     assert engine._pending_allocation_forecast is None
     assert engine._pending_strategy_metrics is None
+    assert engine.last_frame is None
+    assert engine.completed_status == {
+        "available": False,
+        "state": "waiting",
+        "strategy": "mappo",
+        "time_step": None,
+    }
 
 
-@pytest.mark.parametrize("strategy", ["proportional", "mappo"])
-def test_first_strategy_step_initializes_environment_resources(strategy):
+def test_engine_rejects_proportional_strategy():
+    engine = sim_engine.Engine.__new__(sim_engine.Engine)
+
+    with pytest.raises(ValueError, match="only supported allocation strategy"):
+        engine.set_allocation_strategy("proportional")
+
+
+def test_mappo_inference_failure_does_not_fall_back():
+    class Controller:
+        def plan_action(self, _current, _forecast, **_kwargs):
+            raise RuntimeError("actor inference failed")
+
+    engine = sim_engine.Engine.__new__(sim_engine.Engine)
+    engine.allocation_strategy = "mappo"
+    engine.mappo = Controller()
+    engine.hour_start = pd.Timestamp("2025-01-06T00:00:00Z")
+    engine.infrastructure = type(
+        "Infrastructure", (),
+        {"generation": lambda self, _time: {
+            "renewable_generation_kwh": 10.0,
+            "solar_kwh": 6.0,
+            "wind_kwh": 4.0,
+        }},
+    )()
+
+    with pytest.raises(RuntimeError, match="actor inference failed"):
+        engine._allocation_action({"station-1": 1.0}, {"station-1": 2.0})
+
+
+def test_mappo_inference_failure_stops_loop_and_is_broadcast(monkeypatch):
+    class Engine:
+        def advance(self, _wall_dt):
+            raise sim_engine.MAPPOInferenceError(
+                "MAPPO inference failed: actor unavailable"
+            )
+
+    messages = []
+
+    async def broadcast(payload):
+        messages.append(payload)
+
+    monkeypatch.setitem(sim_server.state, "engine", Engine())
+    monkeypatch.setitem(sim_server.state, "status", "running")
+    monkeypatch.setitem(sim_server.state, "error", None)
+    monkeypatch.setitem(sim_server.state, "tick_errors", 0)
+    monkeypatch.setattr(sim_server, "_broadcast", broadcast)
+
+    asyncio.run(sim_server._loop())
+
+    assert sim_server.state["status"] == "failed"
+    assert sim_server.state["error"] == (
+        "MAPPO inference failed: actor unavailable"
+    )
+    assert messages == [{"type": "error", "message": sim_server.state["error"]}]
+
+
+def test_mappo_inference_failure_broadcasts_completed_step_before_error(monkeypatch):
+    completed_frame = {
+        "type": "hour",
+        "completed_status": {
+            "available": True,
+            "state": "completed",
+            "strategy": "mappo",
+            "time_step": 1,
+        },
+    }
+
+    class Engine:
+        def advance(self, _wall_dt):
+            raise sim_engine.MAPPOInferenceError(
+                "MAPPO inference failed: actor unavailable",
+                completed_frame=completed_frame,
+            )
+
+        def positions(self):
+            return {"type": "positions"}
+
+    messages = []
+
+    async def broadcast(payload):
+        messages.append(payload)
+
+    monkeypatch.setitem(sim_server.state, "engine", Engine())
+    monkeypatch.setitem(sim_server.state, "status", "running")
+    monkeypatch.setitem(sim_server.state, "error", None)
+    monkeypatch.setitem(sim_server.state, "tick_errors", 0)
+    monkeypatch.setitem(sim_server.state, "clients", {"test-client"})
+    monkeypatch.setattr(sim_server, "_broadcast", broadcast)
+
+    asyncio.run(sim_server._loop())
+
+    assert [message["type"] for message in messages] == [
+        "positions", "hour", "error"
+    ]
+    assert messages[1]["completed_status"]["available"] is True
+    assert messages[1]["completed_status"]["time_step"] == 1
+    assert sim_server.state["status"] == "failed"
+
+
+def test_first_mappo_step_initializes_environment_resources():
     from marl.config import MARLConfig
     from marl.environment import EnergyManagementEnv
 
@@ -543,42 +742,190 @@ def test_first_strategy_step_initializes_environment_resources(strategy):
         )
     )
     action = {"station-1": {"renewable": 2.0, "grid": 1.0}}
-    controller = type(
-        "Controller",
-        (),
-        {
-            "station_ids": station_ids,
-            "capacities": {"station-1": 10.0},
-            "environment": environment,
-            "plan_action": lambda self, _current, _forecast: action,
-        },
-    )()
+
+    class Controller:
+        def __init__(self):
+            self.station_ids = station_ids
+            self.capacities = {"station-1": 10.0}
+            self.environment = environment
+
+        def plan_action(self, current, forecast, *, renewable_available=100.0):
+            if not self.environment._reset:
+                self.environment.reset(
+                    current, forecast, renewable_available=renewable_available
+                )
+            return action
+
+    class Infrastructure:
+        def generation(self, _timestamp):
+            return {
+                "solar_kwh": 6.0,
+                "wind_kwh": 4.0,
+                "renewable_generation_kwh": 10.0,
+                "renewable_capacity_kw": 100.0,
+                "grid_capacity_kwh": 350.0,
+                "synthetic": True,
+            }
+
+        def hourly_feeder_flows(self, _station_energy, _generation):
+            return {}
+
     engine = sim_engine.Engine.__new__(sim_engine.Engine)
-    engine.mappo = controller
-    engine.allocation_strategy = strategy
+    engine.mappo = Controller()
+    engine.allocation_strategy = "mappo"
     engine._pending_allocation_action = None
     engine._pending_allocation_forecast = None
     engine._pending_strategy_metrics = None
+    engine.hour_start = pd.Timestamp("2025-01-06T00:00:00Z")
+    engine.infrastructure = Infrastructure()
+    engine.station_points = {"station-1": 1}
 
     executed_action, metrics = engine._execute_strategy_step(
         {"station-1": 3.0},
         {"station-1": 4.0},
     )
 
-    assert environment.renewable_available == 100.0
+    assert environment.renewable_available == 10.0
     assert environment.grid_capacity == 350.0
     assert environment.current_grid_load == 0.0
-    assert executed_action == (action if strategy == "mappo" else {
-        "station-1": {"renewable": 4.0, "grid": 0.0}
-    })
-    assert metrics["strategy"] == strategy
+    assert executed_action == action
+    assert metrics["strategy"] == "mappo"
+    assert engine.completed_status["available"] is False
+    assert engine.completed_status["time_step"] is None
+
+    _, completed_metrics = engine._execute_strategy_step(
+        {"station-1": 3.0},
+        {"station-1": 4.0},
+    )
+    allocation = completed_metrics["allocations"]["station-1"]
+    station_energy = completed_metrics["station_energy"]["station-1"]
+    assert engine.completed_status == {
+        "available": True,
+        "state": "completed",
+        "strategy": "mappo",
+        "time_step": 1,
+    }
+    assert station_energy["actual_demand"] == pytest.approx(3.0)
+    assert station_energy["energy_served"] + station_energy["unserved_energy"] == pytest.approx(3.0)
+    assert station_energy["renewable_used"] == pytest.approx(
+        min(allocation["renewable"], 3.0)
+    )
+    assert station_energy["grid_used"] == pytest.approx(
+        min(allocation["grid"], max(3.0 - allocation["renewable"], 0.0))
+    )
+    assert station_energy["actual_demand"] == pytest.approx(
+        station_energy["energy_served"] + station_energy["unserved_energy"]
+    )
+    assert sum(
+        row["energy_served"] for row in completed_metrics["station_energy"].values()
+    ) == pytest.approx(completed_metrics["actual_energy_served"])
+    assert sum(
+        row["unserved_energy"] for row in completed_metrics["station_energy"].values()
+    ) == pytest.approx(completed_metrics["actual_unserved"])
+    assert completed_metrics["generation"]["renewable_generation_kwh"] == 10.0
+
+
+def test_inference_failure_after_environment_step_retains_completed_metrics():
+    from marl.config import MARLConfig
+    from marl.environment import EnergyManagementEnv
+
+    station_ids = ("station-1",)
+    environment = EnergyManagementEnv(
+        MARLConfig(
+            station_ids=station_ids,
+            station_capacities={"station-1": 10.0},
+            renewable_availability=100.0,
+            grid_capacity=350.0,
+        )
+    )
+    action = {"station-1": {"renewable": 2.0, "grid": 1.0}}
+
+    class Controller:
+        def __init__(self):
+            self.station_ids = station_ids
+            self.capacities = {"station-1": 10.0}
+            self.environment = environment
+            self.calls = 0
+
+        def plan_action(
+            self, current, forecast, *, renewable_available=100.0
+        ):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("actor inference failed")
+            self.environment.reset(
+                current, forecast, renewable_available=renewable_available
+            )
+            return action
+
+    engine = sim_engine.Engine.__new__(sim_engine.Engine)
+    engine.mappo = Controller()
+    engine.allocation_strategy = "mappo"
+    engine._pending_allocation_action = None
+    engine._pending_allocation_forecast = None
+    engine._pending_strategy_metrics = None
+    engine.completed_status = {
+        "available": False,
+        "state": "waiting",
+        "strategy": "mappo",
+        "time_step": None,
+    }
+    engine.hour_start = pd.Timestamp("2025-01-06T00:00:00Z")
+    engine.infrastructure = type(
+        "Infrastructure", (),
+        {
+            "generation": lambda self, _time: {
+                "renewable_generation_kwh": 10.0,
+                "solar_kwh": 6.0,
+                "wind_kwh": 4.0,
+            },
+            "hourly_feeder_flows": lambda self, _energy, _generation: {},
+        },
+    )()
+    engine.station_points = {"station-1": 1}
+
+    engine._execute_strategy_step({"station-1": 3.0}, {"station-1": 4.0})
+    with pytest.raises(sim_engine.MAPPOInferenceError, match="actor inference failed"):
+        engine._execute_strategy_step({"station-1": 3.0}, {"station-1": 4.0})
+
+    assert environment.time_step == 1
+    assert engine.completed_status["available"] is True
+    assert engine.completed_status["time_step"] == 1
+    assert engine._pending_strategy_metrics["time_step"] == 1
+
+
+def test_mappo_observes_and_enforces_dynamic_renewable_generation():
+    from sim.mappo_runtime import MAPPOController
+
+    stations = [
+        {"id": f"agent-{index}", "rated_kw": 22.0, "n_points": 1}
+        for index in range(6)
+    ]
+    controller = MAPPOController(stations)
+    demand = {station["id"]: 8.0 for station in stations}
+    forecast = {station["id"]: 10.0 for station in stations}
+
+    controller.plan_action(demand, forecast, renewable_available=0.0)
+    assert controller.environment.renewable_available == 0.0
+    _, _, completed = controller.environment.step(
+        controller._pending_action,
+        controller._pending_forecast,
+        lambda: dict(demand),
+        forecast_source="model",
+        renewable_available_next=17.5,
+    )
+
+    assert completed["renewable_available"] == 0.0
+    assert completed["renewable_allocated"] == pytest.approx(0.0)
+    assert completed["renewable_used"] == pytest.approx(0.0)
+    assert controller.environment.renewable_available == 17.5
 
 
 def test_allocation_strategy_route_updates_engine_runtime(monkeypatch):
     engine = type(
         "Engine",
         (),
-        {"allocation_strategy": "proportional", "set_allocation_strategy": lambda self, strategy: setattr(self, "allocation_strategy", strategy) or strategy},
+        {"allocation_strategy": "mappo", "set_allocation_strategy": lambda self, strategy: setattr(self, "allocation_strategy", strategy) or strategy},
     )()
     monkeypatch.setitem(sim_server.state, "engine", engine)
     monkeypatch.setattr(sim_server, "_broadcast", lambda payload: None)
@@ -588,4 +935,28 @@ def test_allocation_strategy_route_updates_engine_runtime(monkeypatch):
     body = json.loads(response.body)
     assert body["strategy"] == "mappo"
     assert body["controller"] == "mappo"
+    assert body["completed_status"]["available"] is False
+    assert body["completed_status"]["strategy"] == "mappo"
     assert engine.allocation_strategy == "mappo"
+    assert body["available"] == ["mappo"]
+
+
+def test_allocation_strategy_route_rejects_proportional(monkeypatch):
+    engine = type(
+        "Engine",
+        (),
+        {
+            "allocation_strategy": "mappo",
+            "set_allocation_strategy": lambda self, strategy: pytest.fail(
+                f"unexpected strategy switch: {strategy}"
+            ),
+        },
+    )()
+    monkeypatch.setitem(sim_server.state, "engine", engine)
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(sim_server.select_allocation_strategy(
+            {"strategy": "proportional"}
+        ))
+
+    assert error.value.status_code == 422

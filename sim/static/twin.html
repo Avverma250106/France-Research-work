@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#081116">
+  <title>Paris Smart City Digital Twin</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+  <link rel="stylesheet" href="/static/twin.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Paris Smart City Digital Twin home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <path d="M5 23.5h22M8 18.5h16M11 13.5h10M14 8.5h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="16" cy="24" r="2" fill="currentColor"/>
+          </svg>
+        </span>
+        <span class="brand-copy">
+          <strong>PARIS <span>SMART CITY</span></strong>
+          <small>DIGITAL TWIN · EV NETWORK</small>
+        </span>
+      </a>
+      <div class="topbar-right">
+        <div class="connection" id="connection-indicator" data-state="connecting" role="status">
+          <span class="status-dot"></span>
+          <span id="connection-label">Connecting</span>
+        </div>
+        <span class="topbar-divider"></span>
+        <div class="top-clock">
+          <span class="eyebrow">SIMULATION TIME</span>
+          <strong id="top-clock">Unavailable</strong>
+        </div>
+        <div class="top-strategy">
+          <span class="eyebrow">ALLOCATION</span>
+          <strong id="top-strategy">Unavailable</strong>
+        </div>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="panel panel-left" aria-label="Simulation overview">
+        <div class="panel-heading">
+          <div>
+            <span class="eyebrow">NETWORK OVERVIEW</span>
+            <h1>Live operations</h1>
+          </div>
+          <span class="live-pill" id="simulation-status" data-state="connecting" role="status">
+            <i></i><span>Connecting</span>
+          </span>
+        </div>
+
+        <p class="data-freshness" id="data-freshness" role="status" hidden></p>
+
+        <div class="metric-grid">
+          <article class="metric-card">
+            <span class="metric-icon ev-icon" aria-hidden="true">↗</span>
+            <span class="metric-label">VEHICLES IN TRANSIT</span>
+            <strong id="moving-count">Unavailable</strong>
+            <small>Current trips</small>
+          </article>
+          <article class="metric-card">
+            <span class="metric-icon charge-icon" aria-hidden="true">ϟ</span>
+            <span class="metric-label">ACTIVE CHARGING SESSIONS</span>
+            <strong id="charging-count">Unavailable</strong>
+            <small>At charging stations</small>
+          </article>
+        </div>
+
+        <section class="summary-block">
+          <div class="section-title"><span>SIMULATION CONTEXT</span><span class="section-rule"></span></div>
+          <dl class="context-list">
+            <div><dt>Charging stations</dt><dd id="station-count">Unavailable</dd></div>
+            <div><dt>Dataset</dt><dd id="dataset-name">Unavailable</dd></div>
+            <div><dt>Geography</dt><dd id="geography-mode">Unavailable</dd></div>
+            <div><dt>Station data</dt><dd id="station-data-source">Unavailable</dd></div>
+            <div><dt>Demand data</dt><dd id="demand-data-source">Unavailable</dd></div>
+            <div><dt>Routing</dt><dd id="routing-mode">Unavailable</dd></div>
+            <div><dt>Allocation</dt><dd id="strategy-name">Unavailable</dd></div>
+            <div><dt>Forecast model</dt><dd id="forecast-model">Unavailable</dd></div>
+            <div><dt>Forecast status</dt><dd id="forecast-status">Unavailable</dd></div>
+          </dl>
+        </section>
+
+        <section class="summary-block controls-block">
+          <div class="section-title"><span>ALLOCATION CONTROL</span><span class="section-rule"></span></div>
+          <label class="control-label" for="strategy-control">Strategy</label>
+          <select id="strategy-control" class="dark-select" aria-label="Allocation strategy">
+            <option value="mappo">MAPPO</option>
+          </select>
+          <p class="helper-text">Six-agent saved checkpoint · no fallback strategy.</p>
+        </section>
+
+        <div class="panel-footnote">
+          <details class="methodology-note">
+            <summary><span class="footnote-mark" aria-hidden="true">i</span> About this simulation</summary>
+            <p>Mobility, demand, generation, and energy infrastructure are modelled research scenarios.
+              Displayed values are simulation outputs, not measurements from real Paris assets or the
+              electricity grid. Map tiles provide geographic context only.</p>
+          </details>
+        </div>
+      </aside>
+
+      <section class="map-stage" aria-label="Interactive Paris simulation map">
+        <div id="map" role="application" aria-label="Map showing the simulation's stations, demand sites, routes and vehicles"></div>
+        <div class="map-fallback-note" id="map-fallback-note" role="status" hidden>
+          OFFLINE MAP · LOCAL SCHEMATIC · SIMULATION POSITIONS AND ROUTES
+        </div>
+        <div class="energy-network" id="energy-network" data-visible="true" aria-label="Logical energy allocation links">
+          <canvas id="energy-flow-canvas" aria-hidden="true"></canvas>
+          <div class="energy-source renewable-source" id="renewable-source" aria-label="Renewable generation">
+            <span class="energy-source-icon renewable-source-icon" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none">
+                <path d="M17.5 3.5 7 17h7l-1 11.5L25 14h-7l-.5-10.5Z" fill="currentColor"/>
+              </svg>
+            </span>
+            <span class="energy-source-copy">
+              <strong>RENEWABLE GENERATION</strong>
+              <small>SOLAR · NEXT HOUR <b id="solar-generation">Unavailable</b></small>
+              <small>WIND · NEXT HOUR <b id="wind-generation">Unavailable</b></small>
+              <small>AVAILABLE <b id="renewable-availability">Unavailable</b></small>
+              <small>ENERGY UTILIZED · COMPLETED <b id="renewable-used">Unavailable</b></small>
+            </span>
+          </div>
+          <div class="energy-source grid-source" id="grid-source" aria-label="Grid supply">
+            <span class="energy-source-icon grid-source-icon" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none">
+                <path d="M16 3 6 28M16 3l10 25M9 20h14M11 14h10M13 8h6M16 3v25M5 28h22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+            </span>
+            <span class="energy-source-copy">
+              <strong>GRID SUPPLY</strong>
+              <small>GRID CAPACITY / HOUR <b id="grid-capacity">Unavailable</b></small>
+              <small>CURRENT LOAD · COMPLETED <b id="grid-used">Unavailable</b></small>
+            </span>
+          </div>
+          <span class="energy-network-caption">SIMULATED ENERGY FLOWS</span>
+        </div>
+        <div class="map-heading">
+          <div class="map-kicker"><span class="map-pulse"></span> PARIS, FRANCE · NETWORK VIEW</div>
+          <div class="map-caption">Energy infrastructure <span>·</span> simulated fleet</div>
+        </div>
+        <button type="button" class="infrastructure-toggle" id="infrastructure-toggle"
+          aria-pressed="true">Infrastructure on</button>
+        <div class="map-legend" aria-label="Map legend">
+          <span><i class="legend-station"></i> Charging station</span>
+          <span><i class="legend-site"></i> Demand site</span>
+          <span><i class="legend-solar"></i> Solar generation</span>
+          <span><i class="legend-wind"></i> Wind generation</span>
+          <span><i class="legend-substation"></i> Grid substation</span>
+          <span><i class="legend-feeder"></i> Distribution feeder</span>
+          <span><i class="legend-vehicle"></i> Moving EV</span>
+          <span><i class="legend-charging-vehicle"></i> Charging EV</span>
+          <span><i class="legend-route"></i> Vehicle route</span>
+        </div>
+        <div class="map-message" id="map-message" role="status">Waiting for station data…</div>
+      </section>
+
+      <aside class="panel panel-right" aria-label="Charging station information">
+        <div class="panel-heading station-heading">
+          <div>
+            <span class="eyebrow">CHARGING NETWORK</span>
+            <h2>Stations <span class="count-badge" id="station-badge">—</span></h2>
+          </div>
+          <span class="heading-mark" aria-hidden="true">⌖</span>
+        </div>
+        <div class="station-list" id="station-list" aria-label="Station list">
+          <p class="empty-state">Waiting for station data…</p>
+        </div>
+
+        <section class="energy-overview" aria-label="Energy overview">
+          <div class="energy-overview-heading">
+            <div class="section-title"><span>ENERGY OVERVIEW</span><span class="section-rule"></span></div>
+            <button type="button" class="energy-toggle" id="energy-toggle" aria-pressed="true">Links on</button>
+          </div>
+          <p class="energy-step-label" id="energy-step-label">Completed-step results unavailable</p>
+          <dl class="system-energy-grid">
+            <div><dt>Available grid capacity</dt><dd id="system-grid-available">Unavailable</dd></div>
+            <div><dt>Current grid load</dt><dd id="system-grid-load">Unavailable</dd></div>
+            <div><dt>Renewable generation</dt><dd id="system-renewable-generation">Unavailable</dd></div>
+            <div><dt>Renewable energy utilized</dt><dd id="system-renewable-utilized">Unavailable</dd></div>
+            <div><dt>Total station demand</dt><dd id="system-total-demand">Unavailable</dd></div>
+            <div><dt>Energy served</dt><dd id="system-energy-served">Unavailable</dd></div>
+            <div><dt>Unserved demand</dt><dd id="system-energy-unserved">Unavailable</dd></div>
+            <div><dt>Charging network utilization</dt><dd id="system-port-occupancy">Unavailable</dd></div>
+          </dl>
+          <div class="energy-legend" aria-label="Energy flow legend">
+            <span><i class="legend-renewable"></i>Renewable generation</span>
+            <span><i class="legend-grid"></i>Grid supply</span>
+            <span><i class="legend-planned"></i>Planned next-hour allocation</span>
+            <span><i class="legend-completed"></i>Completed energy allocation</span>
+          </div>
+        </section>
+
+        <section class="station-details" aria-live="polite">
+          <div class="section-title"><span>SELECTED STATION</span><span class="section-rule"></span></div>
+          <h3 id="detail-label">Select a station</h3>
+          <p class="detail-id" id="detail-id">Station details will appear here.</p>
+          <dl class="detail-grid">
+            <div><dt>Rated power</dt><dd id="detail-power">Unavailable</dd></div>
+            <div><dt>Charging points</dt><dd id="detail-points">Unavailable</dd></div>
+            <div><dt>Ports occupied</dt><dd id="detail-occupied-ports">Unavailable</dd></div>
+            <div><dt>Vehicles queued</dt><dd id="detail-queued-vehicles">Unavailable</dd></div>
+            <div><dt>Capacity / available</dt><dd id="detail-capacity-available">Unavailable</dd></div>
+            <div><dt>Capacity source</dt><dd id="detail-capacity-source">Unavailable</dd></div>
+            <div><dt>Access</dt><dd id="detail-access">Unavailable</dd></div>
+            <div><dt>Live activity</dt><dd id="detail-activity">Unavailable</dd></div>
+            <div class="detail-wide"><dt>Operator</dt><dd id="detail-operator">Unavailable</dd></div>
+          </dl>
+
+          <div class="section-title demand-title"><span>DEMAND PROFILE · LATEST HOUR</span><span class="section-rule"></span></div>
+          <p class="detail-id" id="demand-scope">Data is unavailable until an hourly frame arrives.</p>
+          <dl class="demand-grid">
+            <div><dt>Actual</dt><dd id="detail-actual">Unavailable</dd></div>
+            <div><dt>Forecast</dt><dd id="detail-forecast">Unavailable</dd></div>
+            <div><dt>Absolute error</dt><dd id="detail-error">Unavailable</dd></div>
+            <div><dt>Sessions started</dt><dd id="detail-sessions">Unavailable</dd></div>
+          </dl>
+
+          <div class="section-title energy-title"><span>COMPLETED ALLOCATION</span><span class="section-rule"></span></div>
+          <p class="detail-id">Executed allocation and demand for the completed simulation step.</p>
+          <dl class="energy-detail-grid">
+            <div><dt>Renewable allocation</dt><dd id="detail-completed-renewable">Unavailable</dd></div>
+            <div><dt>Grid allocation</dt><dd id="detail-completed-grid">Unavailable</dd></div>
+            <div><dt>Total allocated</dt><dd id="detail-completed-total">Unavailable</dd></div>
+            <div><dt>Actual demand</dt><dd id="detail-current-demand">Unavailable</dd></div>
+            <div><dt>Energy served</dt><dd id="detail-served">Unavailable</dd></div>
+            <div><dt>Unserved demand</dt><dd id="detail-unserved">Unavailable</dd></div>
+            <div><dt>Renewable energy utilized</dt><dd id="detail-renewable-used">Unavailable</dd></div>
+            <div><dt>Grid energy used</dt><dd id="detail-grid-used">Unavailable</dd></div>
+          </dl>
+          <div class="section-title energy-title"><span>PLANNED · NEXT HOUR</span><span class="section-rule"></span></div>
+          <dl class="energy-detail-grid planned-energy-grid">
+            <div><dt>Renewable request</dt><dd id="detail-planned-renewable">Unavailable</dd></div>
+            <div><dt>Grid request</dt><dd id="detail-planned-grid">Unavailable</dd></div>
+          </dl>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="timeline">
+      <div class="timeline-time">
+        <span class="timeline-icon" aria-hidden="true">◷</span>
+        <span><small>SIMULATED UTC</small><strong id="timeline-clock">Unavailable</strong></span>
+      </div>
+      <div class="timeline-track-wrap">
+        <div class="timeline-labels"><span>Current simulated hour</span><span id="timeline-hour-label">Awaiting time data</span></div>
+        <div id="timeline-track" class="timeline-track" role="progressbar" aria-label="Progress through current simulated hour" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <span id="timeline-progress"></span>
+        </div>
+      </div>
+      <div class="timeline-activity">
+        <span class="activity-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span><small>SIMULATION ACTIVITY</small><strong id="activity-summary">Awaiting position stream</strong></span>
+      </div>
+    </footer>
+  </div>
+
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="/static/twin.js"></script>
+</body>
+</html>

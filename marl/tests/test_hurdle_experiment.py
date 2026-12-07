@@ -151,7 +151,7 @@ def test_adapter_returns_six_finite_t_plus_one_forecasts_and_enforces_alignment(
     assert set(forecast) == set(DEMO_STATIONS)
     assert len(forecast) == 6
     assert all(np.isfinite(value) for value in forecast.values())
-    assert model.prediction_hours == [current_hour]
+    assert model.prediction_hours == [current_hour + pd.Timedelta(hours=1)]
     assert adapter._pending_target_hour == current_hour + pd.Timedelta(hours=1)
     with pytest.raises(RuntimeError, match="Advance the feature buffer"):
         adapter.forecast(adapter.current_demand)
@@ -177,8 +177,8 @@ def test_adapter_only_advances_after_actual_t_plus_one_is_revealed(tmp_path):
 
     assert set(next_forecast) == set(DEMO_STATIONS)
     assert model.prediction_hours == [
-        target_hour - pd.Timedelta(hours=1),
         target_hour,
+        target_hour + pd.Timedelta(hours=1),
     ]
     for station, entity in adapter.station_to_entity.items():
         latest_hour, latest_demand = adapter.buffer.hourly[entity][-1]

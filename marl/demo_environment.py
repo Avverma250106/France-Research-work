@@ -1,4 +1,4 @@
-"""Run a deterministic proportional-allocation demo with saved T+1 forecasts."""
+"""Run a proportional-allocation demo with exploratory Hurdle model outputs."""
 
 import numpy as np
 import pandas as pd
@@ -6,6 +6,7 @@ import pandas as pd
 from sim import synth
 from sim.features_rt import FeatureBuffer
 from sim.model_service import ModelService
+from sim.synthetic_warmup import WARMUP_SEED, generate_synthetic_warmup
 
 from marl.baseline import proportional_allocation
 from marl.config import DEMO_STATIONS, MARLConfig, RewardConfig
@@ -40,18 +41,13 @@ def _actual_next_hour(rng, entity_id, target_hour):
 
 
 def main():
-    print("Forecast-driven MARL environment demonstration (no trained MARL policy)")
+    print("Exploratory Hurdle-signal environment demonstration (no trained MAPPO policy)")
     model = ModelService()
     entity_ids = [station["entity_id"] for station in DEMO_STATIONS.values()]
-    hourly = pd.read_parquet("artifacts/warmup_hourly.parquet")
-    sessions = pd.read_parquet("artifacts/warmup_sessions.parquet")
-    buffer = FeatureBuffer(entity_ids)
-    buffer.warm(
-        hourly,
-        sessions,
-        prior=model.meta.get("expanding_state"),
-    )
-    rows = buffer.feature_rows(target_mode="forecast").sort_values("entity_id")
+    warmup = generate_synthetic_warmup(entity_ids, seed=WARMUP_SEED)
+    buffer = FeatureBuffer(entity_ids, source_dataset="paris", region="France")
+    buffer.warm(warmup.hourly, warmup.sessions)
+    rows = buffer.feature_rows_for_next_hour().sort_values("entity_id")
     predictions, _ = model.predict(rows)
     by_entity = dict(zip(rows["entity_id"], map(float, predictions)))
     current_by_entity = {
@@ -113,10 +109,14 @@ def main():
         forecast_source="model",
     )
 
-    print(f"Forecast target: {target_hour.isoformat()}")
+    print(f"Operating mode: {model.operating_mode}")
+    print(f"Target contract: {model.target_contract_status}")
+    print(f"Warm-up: synthetic, seed {warmup.metadata['seed']}, 336 hours")
+    print(f"Exploratory model-output timestamp: {target_hour.isoformat()}")
+    print(f"Warning: {model.domain_shift_warning}")
     print("\nStation energy (kWh/timestep):")
     print(
-        f"  {'Station':14s} {'Forecast':>10s} {'Actual':>10s} {'Allocated':>10s} "
+        f"  {'Station':14s} {'Model signal':>10s} {'Actual':>10s} {'Allocated':>10s} "
         f"{'Served':>10s} {'Unserved':>10s} {'Unused':>10s} {'Renewable':>10s} {'Grid':>10s}"
     )
     for station_id in DEMO_STATIONS:
@@ -130,7 +130,7 @@ def main():
             f"{info['unused_or_curtailed_by_station'][station_id]:10.2f} "
             f"{allocation['renewable']:10.2f} {allocation['grid']:10.2f}"
         )
-    print(f"\nTotal forecast demand: {sum(forecast.values()):.2f} kWh/timestep")
+    print(f"\nTotal exploratory model signal: {sum(forecast.values()):.2f} kWh/timestep")
     print(f"Total actual demand: {sum(info['actual_demand_next'].values()):.2f} kWh/timestep")
     print(f"Total allocated: {info['allocated_energy']:.2f} kWh/timestep")
     print(f"Total actual served: {info['actual_energy_served']:.2f} kWh/timestep")

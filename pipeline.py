@@ -22,6 +22,21 @@ DROP_COLUMNS = ["hour", "kwh_allocated", "target", "entity_id", "site"]
 
 CATEGORICAL_COLS = ["source_dataset", "region"]
 
+# Categories and dropped reference levels used by the saved real-data artifact.
+# This vocabulary must not depend on the categories present in a serve batch.
+SAVED_ARTIFACT_CATEGORICAL_VOCAB = {
+    "source_dataset": (
+        "acn",
+        "boulder",
+        "dundee",
+        "palo_alto",
+        "paris",
+        "perth",
+        "sap",
+    ),
+    "region": ("Australia", "California", "Colorado", "France", "UK"),
+}
+
 # Professor feedback: sessions_started must be strictly historical.
 # 24 means the model sees the number of sessions that started at the same
 # entity exactly 24 hours before the prediction hour. Set to 168 to use
@@ -245,7 +260,7 @@ def attach_entity_stats(df, stats, global_mean):
     return df
 
 
-def design_matrix(df, columns=None):
+def design_matrix(df, columns=None, categorical_vocab=None):
     """Build X. When `columns` is given, reindex onto that exact order.
 
     Pinning the column order is mandatory for serving: re-deriving it with
@@ -255,6 +270,27 @@ def design_matrix(df, columns=None):
     X = df.drop(columns=[c for c in DROP_COLUMNS if c in df.columns])
     validate_forecast_feature_leakage(X)
     cats = [c for c in CATEGORICAL_COLS if c in X.columns]
+    if categorical_vocab is not None:
+        for column in cats:
+            if column not in categorical_vocab:
+                raise ValueError(f"No training category vocabulary for {column!r}.")
+            vocabulary = tuple(categorical_vocab[column])
+            if not vocabulary or len(set(vocabulary)) != len(vocabulary):
+                raise ValueError(
+                    f"Invalid training category vocabulary for {column!r}."
+                )
+            if X[column].isna().any():
+                raise ValueError(
+                    f"Missing values are not allowed in categorical feature {column!r}."
+                )
+            unknown = set(X[column].dropna().astype(str)) - set(vocabulary)
+            if unknown:
+                raise ValueError(
+                    f"Unknown {column} categories: {sorted(unknown)}."
+                )
+            X[column] = pd.Categorical(
+                X[column], categories=list(vocabulary), ordered=True
+            )
     X = pd.get_dummies(X, columns=cats, drop_first=True)
     if columns is not None:
         X = X.reindex(columns=columns, fill_value=0)

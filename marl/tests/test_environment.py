@@ -294,6 +294,23 @@ def test_energy_accounting_is_conserved_and_nonnegative():
     assert sum(info["actual_demand_next"].values()) == pytest.approx(
         info["actual_energy_served"] + info["actual_unserved"]
     )
+    assert sum(info["actual_energy_served_by_station"].values()) == pytest.approx(
+        info["actual_energy_served"]
+    )
+    assert sum(info["actual_unserved_by_station"].values()) == pytest.approx(
+        info["actual_unserved"]
+    )
+    assert sum(info["renewable_used_by_station"].values()) == pytest.approx(
+        info["renewable_used"]
+    )
+    assert sum(info["grid_used_by_station"].values()) == pytest.approx(
+        info["grid_used"]
+    )
+    for station_id, demand in info["actual_demand_next"].items():
+        assert demand == pytest.approx(
+            info["actual_energy_served_by_station"][station_id]
+            + info["actual_unserved_by_station"][station_id]
+        )
     assert info["renewable_used"] + info["grid_used"] == pytest.approx(
         info["actual_energy_served"]
     )

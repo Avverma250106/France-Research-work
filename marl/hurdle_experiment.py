@@ -17,6 +17,7 @@ from sim import synth
 from sim.features_rt import FeatureBuffer
 from sim.model_service import ART as MODEL_ARTIFACT_DIRECTORY
 from sim.model_service import ModelService
+from sim.synthetic_warmup import WARMUP_SEED, generate_synthetic_warmup
 
 from .baseline import proportional_allocation
 from .config import DEMO_STATIONS, MARLConfig
@@ -46,7 +47,7 @@ SESSION_COLUMNS = (
 def station_entity_mapping(
     station_ids: Sequence[str],
 ) -> dict[str, str]:
-    """Resolve MARL station labels to the trained Paris model entities."""
+    """Preserve the six synthetic Paris station-to-entity identifiers."""
     if set(station_ids) != set(DEMO_STATIONS):
         raise ValueError(
             "The existing hurdle artifacts support exactly the configured demo "
@@ -59,7 +60,7 @@ def station_entity_mapping(
 
 
 class HurdleForecastAdapter:
-    """Stateful causal adapter around the existing ModelService artifacts."""
+    """Causal adapter; exploratory outputs do not establish the model target."""
 
     source_name = "model"
 
@@ -71,58 +72,75 @@ class HurdleForecastAdapter:
         artifact_directory: str | Path = MODEL_ARTIFACT_DIRECTORY,
         warmup_hourly_path: str | Path | None = None,
         warmup_sessions_path: str | Path | None = None,
+        operating_mode: str | None = None,
+        warmup_seed: int = WARMUP_SEED,
     ):
+        model_mode = getattr(model, "operating_mode", None) if model is not None else None
+        operating_mode = operating_mode or model_mode or "exploratory_out_of_domain"
+        if operating_mode not in {
+            "validated_forecast",
+            "exploratory_out_of_domain",
+        }:
+            raise ValueError(f"Unknown model operating mode: {operating_mode!r}.")
         self.station_ids = tuple(station_ids)
         self.station_to_entity = station_entity_mapping(self.station_ids)
         self.entity_to_station = {
             entity_id: station_id
             for station_id, entity_id in self.station_to_entity.items()
         }
-        self.model = model or ModelService(artifact_directory)
-        self.artifact_directory = Path(artifact_directory)
-        if self.model.target_mode != "forecast":
-            raise ValueError("The saved hurdle model must use target_mode='forecast'.")
-        if self.model.data_source != "synthetic":
-            raise ValueError(
-                "This session-compatible experiment requires the existing "
-                "synthetic-trained hurdle artifacts."
-            )
-        missing = set(self.station_to_entity.values()) - set(
-            map(str, self.model.meta.get("entities", ()))
+        self.model = model or ModelService(
+            artifact_directory, operating_mode=operating_mode
         )
-        if missing:
+        self.operating_mode = operating_mode
+        self.artifact_directory = Path(artifact_directory)
+        model_meta = getattr(self.model, "meta", {})
+        target_contract_status = getattr(
+            self.model,
+            "target_contract_status",
+            model_meta.get("target_contract_status", "unknown"),
+        )
+        if self.operating_mode == "validated_forecast" and not (
+            target_contract_status == "verified"
+            and model_meta.get("target_mode") == "forecast"
+        ):
             raise ValueError(
-                f"The saved model does not contain required entities: {sorted(missing)}."
+                "validated_forecast requires independently verified forecast "
+                "target-contract metadata."
+            )
+        if not hasattr(self.model, "predict"):
+            raise ValueError(
+                "The configured hurdle model does not expose a prediction method."
             )
 
-        self.warmup_hourly_path = Path(
-            warmup_hourly_path or self.artifact_directory / "warmup_hourly.parquet"
-        )
-        self.warmup_sessions_path = Path(
-            warmup_sessions_path or self.artifact_directory / "warmup_sessions.parquet"
-        )
-        missing_files = [
-            str(path)
-            for path in (self.warmup_hourly_path, self.warmup_sessions_path)
-            if not path.is_file()
-        ]
-        if missing_files:
-            raise FileNotFoundError(
-                f"Missing hurdle warm-up data: {missing_files}."
+        if (warmup_hourly_path is None) != (warmup_sessions_path is None):
+            raise ValueError(
+                "Warm-up hourly and session paths must be supplied together."
             )
+        if warmup_hourly_path is None:
+            warmup = generate_synthetic_warmup(
+                self.station_to_entity.values(), seed=warmup_seed
+            )
+            self._warmup_hourly = warmup.hourly
+            self._warmup_sessions = warmup.sessions
+            self.warmup_metadata = warmup.metadata
+        else:
+            self._warmup_hourly = pd.read_parquet(warmup_hourly_path)
+            self._warmup_sessions = pd.read_parquet(warmup_sessions_path)
+            self.warmup_metadata = {
+                "source": "provided",
+                "hours_per_station": 336,
+                "seed": None,
+            }
         self.reset()
 
     def reset(self) -> Mapping[str, float]:
         """Reload the saved causal warm-up state and return demand at its last hour."""
-        hourly = pd.read_parquet(self.warmup_hourly_path)
-        sessions = pd.read_parquet(self.warmup_sessions_path)
+        hourly = self._warmup_hourly.copy()
+        sessions = self._warmup_sessions.copy()
+        self._validate_warmup(hourly, sessions)
         self.warmup_sessions = sessions.copy()
         self.buffer = FeatureBuffer(list(self.station_to_entity.values()))
-        self.buffer.warm(
-            hourly,
-            sessions,
-            prior=self.model.meta.get("expanding_state"),
-        )
+        self.buffer.warm(hourly, sessions)
         self.current_hour = self.buffer.last_hour()
         if self.current_hour is None:
             raise ValueError("Hurdle warm-up contains no hourly observations.")
@@ -136,6 +154,7 @@ class HurdleForecastAdapter:
             latest[station_id] = float(value)
         self.current_demand = latest
         self._pending_target_hour: pd.Timestamp | None = None
+        self.last_forecast_timestamp: pd.Timestamp | None = None
         return dict(latest)
 
     def forecast(
@@ -152,7 +171,7 @@ class HurdleForecastAdapter:
             raise RuntimeError(
                 "Advance the feature buffer with the realized hour before forecasting again."
             )
-        rows = self.buffer.feature_rows(target_mode="forecast")
+        rows = self.buffer.feature_rows_for_next_hour()
         if rows is None or len(rows) != len(self.station_ids):
             raise ValueError("Could not produce exactly one feature row per station.")
         rows = rows.sort_values("entity_id").reset_index(drop=True)
@@ -167,8 +186,13 @@ class HurdleForecastAdapter:
         if len(times) != 1:
             raise ValueError("Feature rows must share a single prediction timestamp.")
         prediction_hour = pd.Timestamp(times[0])
-        if prediction_hour != pd.Timestamp(self.current_hour):
-            raise ValueError("Feature timestamp does not match the current state hour.")
+        expected_prediction_hour = (
+            pd.Timestamp(self.current_hour) + pd.Timedelta(hours=1)
+        )
+        if prediction_hour != expected_prediction_hour:
+            raise ValueError(
+                "Feature timestamp does not match the next state hour."
+            )
 
         predictions, _ = self.model.predict(rows)
         if len(predictions) != len(rows):
@@ -183,8 +207,79 @@ class HurdleForecastAdapter:
         }
         if not np.isfinite(list(forecast.values())).all():
             raise ValueError("Hurdle model returned a non-finite demand prediction.")
-        self._pending_target_hour = prediction_hour + pd.Timedelta(hours=1)
+        self._pending_target_hour = prediction_hour
+        self.last_forecast_timestamp = prediction_hour
         return forecast
+
+    def public_metadata(self) -> dict:
+        metadata = (
+            self.model.public_metadata()
+            if hasattr(self.model, "public_metadata")
+            else {
+                "model_name": "Hurdle-XGBoost",
+                "training_data_source": getattr(self.model, "data_source", "unknown"),
+                "operating_mode": self.operating_mode,
+                "target_contract_status": getattr(
+                    self.model, "target_contract_status", "unknown"
+                ),
+                "domain_shift_warning": (
+                    "Exploratory out-of-domain inference only; target contract "
+                    "has not been verified."
+                ),
+            }
+        )
+        stats = (
+            self.model.entity_statistics_provenance(self.station_to_entity.values())
+            if hasattr(self.model, "entity_statistics_provenance")
+            else {}
+        )
+        metadata["station_identity"] = {
+            station_id: {
+                "station_id": station_id,
+                "entity_id": entity_id,
+                "entity_statistics": stats.get(entity_id, {"source": "unknown"}),
+            }
+            for station_id, entity_id in self.station_to_entity.items()
+        }
+        metadata["warmup"] = self.warmup_metadata
+        metadata["forecast_timestamp"] = (
+            self.last_forecast_timestamp.isoformat()
+            if self.last_forecast_timestamp is not None
+            else None
+        )
+        return metadata
+
+    def _validate_warmup(self, hourly, sessions) -> None:
+        expected_entities = set(self.station_to_entity.values())
+        if set(hourly["entity_id"].astype(str)) != expected_entities:
+            raise ValueError("Warm-up hourly history must cover all six stations.")
+        if not set(sessions["entity_id"].astype(str)).issubset(expected_entities):
+            raise ValueError("Warm-up sessions contain an unknown station entity.")
+        hourly = hourly.copy()
+        hourly["hour"] = pd.to_datetime(hourly["hour"], utc=True)
+        expected_hours = None
+        for entity_id, group in hourly.groupby(hourly["entity_id"].astype(str)):
+            hours = group["hour"].sort_values().drop_duplicates()
+            if len(hours) != 336:
+                raise ValueError(
+                    f"Warm-up for {entity_id} must contain exactly 336 hours."
+                )
+            if expected_hours is None:
+                expected_hours = hours.reset_index(drop=True)
+            elif not hours.reset_index(drop=True).equals(expected_hours):
+                raise ValueError("Station warm-up histories must share timestamps.")
+            if not hours.diff().dropna().eq(pd.Timedelta(hours=1)).all():
+                raise ValueError(
+                    f"Warm-up for {entity_id} must contain contiguous hours."
+                )
+        evaluation_start = expected_hours.iloc[-1] + pd.Timedelta(hours=1)
+        if not sessions.empty:
+            connect = pd.to_datetime(sessions["connect_time_utc"], utc=True)
+            end = pd.to_datetime(sessions["charge_end_time_utc"], utc=True)
+            if (connect >= evaluation_start).any() or (end > evaluation_start).any():
+                raise ValueError(
+                    "Warm-up sessions must end before the evaluation period."
+                )
 
     def advance(
         self,
@@ -269,7 +364,7 @@ def generate_session_scenario(
     grid_capacity: float,
     current_grid_load: float = 0.0,
 ) -> HurdleEpisodeScenario:
-    """Generate future sessions using the saved model's sim.synth process."""
+    """Generate held-out synthetic sessions with the simulator's arrival process."""
     if horizon <= 0:
         raise ValueError("horizon must be positive.")
     start_hour = pd.Timestamp(adapter.current_hour).tz_convert("UTC")

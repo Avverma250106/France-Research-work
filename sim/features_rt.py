@@ -29,17 +29,23 @@ class FeatureBuffer:
         self.cum = {e: [0.0, 0] for e in self.entities}                      # [sum, count]
 
     def warm(self, hourly_df, sessions_df, prior=None):
-        """Seed from real history so lag_168h is valid at t=0, not cold.
+        """Seed from history so lag_168h is valid at t=0, not cold.
 
         `prior` is {entity: [sum, count]} over the FULL training history, which
         the ring buffer cannot see. Without it expanding_mean drifts.
         """
+        has_prior = bool(prior)
         if prior:
             for e in self.entities:
                 if e in prior:
                     self.cum[e] = [float(prior[e][0]), int(prior[e][1])]
         for e in self.entities:
             h = hourly_df[hourly_df["entity_id"] == e].sort_values("hour")
+            if not has_prior or e not in prior:
+                self.cum[e] = [
+                    float(h["kwh_allocated"].sum()),
+                    int(len(h)),
+                ]
             for _, r in h.tail(KEEP_HOURS).iterrows():
                 self.hourly[e].append((pd.Timestamp(r["hour"]), float(r["kwh_allocated"])))
             s = sessions_df[sessions_df["entity_id"] == e]

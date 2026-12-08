@@ -38,9 +38,21 @@ def test_digital_twin_uses_professional_labels_and_preserves_methodology_disclos
     page = (sim_server.STATIC / "twin.html").read_text(encoding="utf-8")
     script = (sim_server.STATIC / "twin.js").read_text(encoding="utf-8")
 
+    assert "/static/vendor/maplibre-gl/maplibre-gl.js" in page
+    assert "/static/vendor/maplibre-gl/maplibre-gl.css" in page
+    assert "https://" not in page
+    assert "https://" not in script
+    assert (sim_server.STATIC / "vendor" / "maplibre-gl" / "maplibre-gl.js").is_file()
+    assert (sim_server.STATIC / "vendor" / "maplibre-gl" / "maplibre-gl.css").is_file()
+    assert "OFFLINE MAP" in page
     assert "About this simulation" in page
-    assert "modelled research scenarios" in page
-    assert "not measurements from real Paris assets" in page
+    assert "City of Paris public EV charging dataset" in page
+    assert "OpenStreetMap contributors" in page
+    assert "modeled scenarios" in page
+    assert "not live measurements" in page
+    assert "Station site capacities are synthetic assumptions" in page
+    assert "point-level" in page
+    assert "nominal power comes from the source dataset" in page
     assert "Solar generation" in page
     assert "Wind generation" in page
     assert "Grid substation" in page
@@ -55,8 +67,13 @@ def test_digital_twin_uses_professional_labels_and_preserves_methodology_disclos
     assert "Total station demand" in page
     assert "Energy served" in page
     assert "Unserved demand" in page
+    assert "Renewable utilization" in page
+    assert "Completed reward" in page
+    assert "Next-hour forecast · MAPPO input" in page
     assert "Charging network utilization" in page
-    assert "Synthetic" not in page
+    assert "forecastByStation" in script
+    assert "detail-next-forecast" in script
+    assert "completed.remaining_grid_capacity" in script
     assert 'id="infrastructure-toggle"' in page
     assert "twin-infrastructure-generation" in script
     assert "completedStatus.available === true" in script

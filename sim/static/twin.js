@@ -47,8 +47,6 @@
     lastRenderAt: 0,
     socket: null,
     reconnectTimer: null,
-    mapFallbackTimer: null,
-    mapBasemapContentLoaded: false,
     mapReady: false,
     hasFitBounds: false,
     animationFrame: null,
@@ -67,265 +65,27 @@
     zoom: 10.9,
     pitch: 38,
     bearing: -12,
-    attributionControl: { compact: true },
+    attributionControl: {
+      compact: true,
+      customAttribution: "© OpenStreetMap contributors · ODbL"
+    },
     style: {
       version: 8,
-      glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
-      sources: {
-        osm: {
-          type: "raster",
-          tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
-          tileSize: 256,
-          maxzoom: 19,
-          attribution: "© OpenStreetMap contributors"
-        },
-        ign: {
-          type: "raster",
-          tiles: [
-            "https://data.geopf.fr/wmts?SERVICE=WMTS&VERSION=1.0.0&REQUEST=GetTile"
-              + "&LAYER=GEOGRAPHICALGRIDSYSTEMS.PLANIGNV2&STYLE=normal&TILEMATRIXSET=PM"
-              + "&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/png"
-          ],
-          tileSize: 256,
-          maxzoom: 19,
-          attribution: "IGN Géoplateforme"
-        },
-        openmaptiles: {
-          type: "vector",
-          url: "https://tiles.openfreemap.org/planet",
-          attribution: "© OpenStreetMap contributors · OpenFreeMap"
-        }
-      },
-      layers: [
-        { id: "background", type: "background", paint: { "background-color": "#0b171c" } },
-        {
-          id: "osm",
-          type: "raster",
-          source: "osm",
-          paint: {
-            "raster-saturation": -0.75,
-            "raster-contrast": 0.08,
-            "raster-brightness-min": 0.08,
-            "raster-brightness-max": 0.28,
-            "raster-fade-duration": 180
-          }
-        },
-        {
-          id: "ign",
-          type: "raster",
-          source: "ign",
-          paint: {
-            "raster-opacity": 0.07,
-            "raster-saturation": -0.8,
-            "raster-contrast": 0.1,
-            "raster-fade-duration": 180
-          }
-        },
-        {
-          id: "vector-water",
-          type: "fill",
-          source: "openmaptiles",
-          "source-layer": "water",
-          minzoom: 7,
-          paint: {
-            "fill-color": "#0b3140",
-            "fill-opacity": 0.84,
-            "fill-outline-color": "#175065"
-          }
-        },
-        {
-          id: "vector-neighborhoods",
-          type: "fill",
-          source: "openmaptiles",
-          "source-layer": "landuse",
-          minzoom: 9,
-          filter: ["==", ["get", "class"], "residential"],
-          paint: {
-            "fill-color": "#10242b",
-            "fill-opacity": 0.48
-          }
-        },
-        {
-          id: "vector-parks",
-          type: "fill",
-          source: "openmaptiles",
-          "source-layer": "landuse",
-          minzoom: 8,
-          filter: ["match", ["get", "class"], ["park", "garden", "golf"], true, false],
-          paint: {
-            "fill-color": "#103b32",
-            "fill-opacity": 0.78,
-            "fill-outline-color": "#1c5848"
-          }
-        },
-        {
-          id: "vector-woodland",
-          type: "fill",
-          source: "openmaptiles",
-          "source-layer": "landcover",
-          minzoom: 9,
-          filter: ["==", ["get", "class"], "wood"],
-          paint: {
-            "fill-color": "#12372f",
-            "fill-opacity": 0.72
-          }
-        },
-        {
-          id: "vector-waterways",
-          type: "line",
-          source: "openmaptiles",
-          "source-layer": "waterway",
-          minzoom: 8,
-          paint: {
-            "line-color": "#26718a",
-            "line-opacity": 0.72,
-            "line-width": ["interpolate", ["linear"], ["zoom"], 8, 0.5, 15, 2.2]
-          }
-        },
-        {
-          id: "vector-buildings",
-          type: "fill-extrusion",
-          source: "openmaptiles",
-          "source-layer": "building",
-          minzoom: 13,
-          filter: ["match", ["geometry-type"], ["Polygon", "MultiPolygon"], true, false],
-          paint: {
-            "fill-extrusion-color": "#17313b",
-            "fill-extrusion-opacity": 0.82,
-            "fill-extrusion-base": [
-              "coalesce",
-              ["to-number", ["get", "render_min_height"]],
-              ["to-number", ["get", "min_height"]],
-              0
-            ],
-            "fill-extrusion-height": [
-              "coalesce",
-              ["to-number", ["get", "render_height"]],
-              ["to-number", ["get", "height"]],
-              4
-            ],
-            "fill-extrusion-vertical-gradient": true
-          }
-        },
-        {
-          id: "vector-major-road-casing",
-          type: "line",
-          source: "openmaptiles",
-          "source-layer": "transportation",
-          minzoom: 9,
-          filter: ["match", ["get", "class"], ["motorway", "trunk", "primary", "secondary"], true, false],
-          layout: { "line-cap": "round", "line-join": "round" },
-          paint: {
-            "line-color": "#0b1c23",
-            "line-opacity": 0.94,
-            "line-width": ["interpolate", ["linear"], ["zoom"], 9, 1.5, 13, 5, 17, 15]
-          }
-        },
-        {
-          id: "vector-major-roads",
-          type: "line",
-          source: "openmaptiles",
-          "source-layer": "transportation",
-          minzoom: 9,
-          filter: ["match", ["get", "class"], ["motorway", "trunk", "primary", "secondary"], true, false],
-          layout: { "line-cap": "round", "line-join": "round" },
-          paint: {
-            "line-color": ["match", ["get", "class"], "motorway", "#397d8d", "trunk", "#326b7b", "primary", "#2c5968", "#254653"],
-            "line-opacity": 0.94,
-            "line-width": ["interpolate", ["linear"], ["zoom"], 9, 0.7, 13, 2.4, 17, 8]
-          }
-        },
-        {
-          id: "vector-local-roads",
-          type: "line",
-          source: "openmaptiles",
-          "source-layer": "transportation",
-          minzoom: 12,
-          filter: ["match", ["get", "class"], ["tertiary", "minor", "service", "residential", "living_street", "track"], true, false],
-          layout: { "line-cap": "round", "line-join": "round" },
-          paint: {
-            "line-color": "#34515b",
-            "line-opacity": 0.62,
-            "line-width": ["interpolate", ["linear"], ["zoom"], 12, 0.45, 16, 2.1]
-          }
-        },
-        {
-          id: "vector-railways",
-          type: "line",
-          source: "openmaptiles",
-          "source-layer": "transportation",
-          minzoom: 12,
-          filter: ["==", ["get", "class"], "rail"],
-          paint: {
-            "line-color": "#6b7780",
-            "line-opacity": 0.56,
-            "line-dasharray": [2, 2],
-            "line-width": ["interpolate", ["linear"], ["zoom"], 12, 0.8, 16, 2.2]
-          }
-        },
-        {
-          id: "vector-place-labels",
-          type: "symbol",
-          source: "openmaptiles",
-          "source-layer": "place",
-          minzoom: 11,
-          filter: ["match", ["get", "class"], ["suburb", "neighbourhood", "quarter"], true, false],
-          layout: {
-            "text-field": ["coalesce", ["get", "name:en"], ["get", "name"]],
-            "text-font": ["Noto Sans Regular"],
-            "text-size": ["interpolate", ["linear"], ["zoom"], 11, 10, 15, 13],
-            "text-letter-spacing": 0.12,
-            "text-transform": "uppercase",
-            "text-max-width": 9,
-            "text-allow-overlap": false
-          },
-          paint: {
-            "text-color": "#9ab2b8",
-            "text-halo-color": "#0b171c",
-            "text-halo-width": 1.5,
-            "text-opacity": 0.72
-          }
-        }
-      ]
+      sources: {},
+      layers: [{
+        id: "background",
+        type: "background",
+        paint: { "background-color": "#0b171c" }
+      }]
     }
   });
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
 
-  const externalBasemapSources = new Set(["osm", "ign", "openmaptiles"]);
-  function setMapFallback(enabled) {
-    const stage = document.querySelector(".map-stage");
-    stage.dataset.mapFallback = String(enabled);
-    $("map-fallback-note").hidden = !enabled;
+  function finiteNumber(value) {
+    if (value === undefined || value === null || value === "") return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
   }
-
-  function scheduleMapFallbackCheck(delay) {
-    if (state.mapFallbackTimer !== null) {
-      window.clearTimeout(state.mapFallbackTimer);
-    }
-    state.mapFallbackTimer = window.setTimeout(() => {
-      state.mapFallbackTimer = null;
-      if (!state.mapBasemapContentLoaded) setMapFallback(true);
-    }, delay);
-  }
-
-  map.on("sourcedata", event => {
-    if (externalBasemapSources.has(event.sourceId) && event.sourceDataType === "content") {
-      state.mapBasemapContentLoaded = true;
-      setMapFallback(false);
-      if (state.mapFallbackTimer !== null) {
-        window.clearTimeout(state.mapFallbackTimer);
-        state.mapFallbackTimer = null;
-      }
-    }
-  });
-  map.on("error", event => {
-    if (externalBasemapSources.has(event.sourceId)) {
-      state.mapBasemapContentLoaded = false;
-      scheduleMapFallbackCheck(2500);
-    }
-  });
-  map.on("moveend", () => scheduleMapFallbackCheck(3500));
-  scheduleMapFallbackCheck(6000);
 
   function makePlugIcon() {
     const canvas = document.createElement("canvas");
@@ -433,10 +193,21 @@
     map.addSource("twin-stations", { type: "geojson", data: emptyFeatureCollection() });
     map.addSource("twin-sites", { type: "geojson", data: emptyFeatureCollection() });
     map.addSource("twin-infrastructure", { type: "geojson", data: emptyFeatureCollection() });
+    map.addSource("twin-roads", { type: "geojson", data: emptyFeatureCollection() });
     map.addSource("twin-routes", { type: "geojson", data: emptyFeatureCollection(), lineMetrics: true });
     map.addSource("twin-vehicles", { type: "geojson", data: emptyFeatureCollection() });
     map.addSource("twin-charging", { type: "geojson", data: emptyFeatureCollection() });
 
+    map.addLayer({
+      id: "twin-road-network",
+      type: "line",
+      source: "twin-roads",
+      paint: {
+        "line-color": "#55747b",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 8, 0.35, 13, 0.8, 16, 1.15],
+        "line-opacity": 0.38
+      }
+    });
     map.addLayer({
       id: "twin-infrastructure-feeders",
       type: "line",
@@ -595,14 +366,6 @@
         "icon-size": 0.62,
         "icon-allow-overlap": true,
         "icon-ignore-placement": true,
-        "text-field": ["get", "label"],
-        "text-font": ["Noto Sans Regular"],
-        "text-size": ["interpolate", ["linear"], ["zoom"], 10, 9, 14, 11],
-        "text-anchor": "top",
-        "text-offset": [0, 1.08],
-        "text-max-width": 10,
-        "text-padding": 5,
-        "text-optional": true,
         "symbol-sort-key": ["case", ["get", "selected"], 0, 1]
       },
       paint: {
@@ -681,6 +444,32 @@
         && features[0].properties.station_id;
       if (stationId) selectStation(String(stationId));
     });
+    map.on("click", "twin-vehicle-icons", event => {
+      const feature = event.features && event.features[0];
+      if (!feature || !feature.properties) return;
+      const properties = feature.properties;
+      const rows = [
+        ["Vehicle", properties.id],
+        ["Status", properties.state],
+        ["Destination", properties.destination || "Outbound road origin"],
+        ["Route progress", `${formatNumber(Number(properties.progress_fraction) * 100, 1)}%`],
+        ["Simulated speed", `${formatNumber(properties.speed_kph, 1)} km/h`],
+        ["Position", `${formatNumber(event.lngLat.lng, 5)}, ${formatNumber(event.lngLat.lat, 5)}`]
+      ];
+      const content = document.createElement("div");
+      content.className = "vehicle-popup";
+      rows.forEach(([label, value]) => {
+        const row = document.createElement("p");
+        const name = document.createElement("strong");
+        name.textContent = `${label}: `;
+        row.append(name, document.createTextNode(String(value)));
+        content.append(row);
+      });
+      new maplibregl.Popup({ closeButton: true, maxWidth: "260px" })
+        .setLngLat(event.lngLat)
+        .setDOMContent(content)
+        .addTo(map);
+    });
     map.on("mousemove", event => {
       const features = map.queryRenderedFeatures(event.point, {
         layers: ["twin-station-symbols", "twin-stations"]
@@ -703,6 +492,7 @@
     map.getSource("twin-sites").setData(state.siteFeatures);
     map.getSource("twin-infrastructure").setData(state.infrastructureFeatures);
     map.getSource("twin-routes").setData(state.routeFeatures);
+    loadRoadGeometry();
     map.resize();
     if (state.stations.length) fitToStations();
     startAnimationLoop();
@@ -711,6 +501,27 @@
   map.on("style.load", initializeLayers);
   const handleResize = () => map.resize();
   window.addEventListener("resize", handleResize);
+
+  async function loadRoadGeometry() {
+    try {
+      const response = await fetch("/api/roads.geojson", { cache: "force-cache" });
+      if (!response.ok) {
+        throw new Error(`Local road geometry returned HTTP ${response.status}.`);
+      }
+      const collection = await response.json();
+      if (!collection || collection.type !== "FeatureCollection"
+        || !Array.isArray(collection.features) || !collection.features.length) {
+        throw new Error("Local road geometry is empty or invalid.");
+      }
+      if (!state.destroyed && map.getSource("twin-roads")) {
+        map.getSource("twin-roads").setData(collection);
+      }
+    } catch (error) {
+      if (!state.destroyed) {
+        $("map-message").textContent = `Paris road geometry unavailable: ${error.message}`;
+      }
+    }
+  }
 
   function setText(id, value) {
     const element = $(id);
@@ -785,6 +596,7 @@
     const currentDemandByStation = new Map();
     const stationEnergyByStation = new Map();
     const stationCapacityByStation = new Map();
+    const forecastByStation = new Map();
 
     stationIds.forEach(stationId => {
       const completedRow = completedAllocations && completedAllocations[stationId];
@@ -793,6 +605,10 @@
         stationId,
         readStationMetric(mappo.capacity_kwh, stationId)
           ?? energyValue(actualRow && actualRow.capacity_kw)
+      );
+      forecastByStation.set(
+        stationId,
+        readStationMetric(mappo.forecast_demand, stationId)
       );
       const renewable = energyValue(completedRow && completedRow.renewable);
       const grid = energyValue(completedRow && completedRow.grid);
@@ -836,7 +652,9 @@
         stationEnergyByStation.get(stationId).actualDemand
       )))
       : null;
-    const generation = isRecord(mappo.generation) ? mappo.generation : null;
+    const generation = completedStep && isRecord(completed.generation)
+      ? completed.generation
+      : (isRecord(mappo.generation) ? mappo.generation : null);
     const gridCapacity = energyValue(mappo.grid_capacity_kwh);
     const gridUsed = completedStep ? energyValue(completed.grid_used) : null;
     const renewableGeneration = sumComplete([
@@ -856,21 +674,36 @@
       completedStatus,
       completedByStation,
       plannedByStation,
+      forecastByStation,
       currentDemandByStation,
       stationEnergyByStation,
       stationCapacityByStation,
       completedTotal,
       plannedTotal,
-      renewableAvailability: energyValue(mappo.renewable_availability_kwh),
+      renewableAvailability: completedStep && completed.renewable_available !== undefined
+        ? energyValue(completed.renewable_available)
+        : energyValue(mappo.renewable_availability_kwh),
       gridCapacity,
-      availableGridCapacity: completedStep && gridCapacity !== null && gridUsed !== null
-        ? Math.max(0, gridCapacity - gridUsed) : null,
+      availableGridCapacity: completedStep
+        ? energyValue(completed.remaining_grid_capacity)
+          ?? (gridCapacity !== null && gridUsed !== null
+            ? Math.max(0, gridCapacity - gridUsed) : null)
+        : null,
       totalDemand,
       renewableGeneration,
       renewableUsed: completedStep ? energyValue(completed.renewable_used) : null,
+      renewableUtilization: completedStep
+        ? energyValue(completed.renewable_utilization)
+          ?? (energyValue(completed.renewable_available) > 0
+            ? energyValue(completed.renewable_used)
+              / energyValue(completed.renewable_available) : null)
+        : null,
       gridUsed,
+      gridLoad: completedStep
+        ? energyValue(completed.realized_grid_load) ?? gridUsed : null,
       actualServed: completedStep ? energyValue(completed.actual_energy_served) : null,
       actualUnserved: completedStep ? energyValue(completed.actual_unserved) : null,
+      reward: completedStep ? finiteNumber(completed.global_reward) : null,
       solarGeneration: energyValue(generation && generation.solar_kwh),
       windGeneration: energyValue(generation && generation.wind_kwh),
       generation,
@@ -1196,7 +1029,21 @@
     if (station.rated_kw === undefined || station.rated_kw === null || station.rated_kw === "") {
       return unavailable;
     }
-    return `${formatNumber(station.rated_kw, 1)} kW`;
+    return `${formatNumber(station.rated_kw, 1)} kW · modeled assumption`;
+  }
+
+  function formatPointPower(station) {
+    const ratings = isRecord(station.power_ratings_kw_by_pdc)
+      ? Object.values(station.power_ratings_kw_by_pdc)
+        .map(Number).filter(value => Number.isFinite(value) && value > 0)
+      : [];
+    if (!ratings.length) return unavailable;
+    const low = Math.min(...ratings);
+    const high = Math.max(...ratings);
+    const value = low === high
+      ? `${formatNumber(low, 1)} kW per point`
+      : `${formatNumber(low, 1)}–${formatNumber(high, 1)} kW per point`;
+    return `${value} · dataset nominal`;
   }
 
   function matchingSite(station) {
@@ -1249,6 +1096,10 @@
     setText("system-total-demand", formatEnergy(energy && energy.totalDemand));
     setText("system-energy-served", formatEnergy(energy && energy.actualServed));
     setText("system-energy-unserved", formatEnergy(energy && energy.actualUnserved));
+    setText("system-renewable-utilization", energy && energy.renewableUtilization !== null
+      ? `${formatNumber(energy.renewableUtilization * 100, 1)}%` : unavailable);
+    setText("system-reward", energy && energy.reward !== null
+      ? formatNumber(energy.reward, 2) : unavailable);
     const portRows = Object.values(state.portStatus);
     const occupiedPorts = portRows.reduce(
       (total, row) => total + (Number(row.occupied_ports) || 0), 0
@@ -1275,8 +1126,11 @@
     if (!station) {
       setText("detail-label", "Select a station");
       setText("detail-id", "Station details will appear here.");
-      ["detail-power", "detail-points", "detail-capacity-source", "detail-access",
-        "detail-operator", "detail-activity", "detail-actual", "detail-forecast", "detail-error",
+      setText("detail-official-id", unavailable);
+      ["detail-address", "detail-arrondissement", "detail-power", "detail-points",
+        "detail-point-power", "detail-capacity-source", "detail-access",
+        "detail-operator", "detail-activity", "detail-actual", "detail-forecast",
+        "detail-next-forecast", "detail-error",
         "detail-sessions", "detail-occupied-ports", "detail-queued-vehicles",
         "detail-capacity-available"].forEach(id => setText(id, unavailable));
       renderStationEnergy(null);
@@ -1286,8 +1140,13 @@
 
     setText("detail-label", station.label || String(station.id));
     setText("detail-id", `${station.id} · ${station.entity_id || "Entity unavailable"}`);
+    setText("detail-official-id", station.source_station_id
+      ? `Paris Data station ID · ${station.source_station_id}` : unavailable);
+    setText("detail-address", station.address);
+    setText("detail-arrondissement", station.arrondissement);
     setText("detail-power", formatPower(station));
     setText("detail-points", station.n_points == null ? unavailable : station.n_points);
+    setText("detail-point-power", formatPointPower(station));
     const ports = state.portStatus[String(station.id)];
     setText("detail-occupied-ports", ports
       ? `${ports.occupied_ports} / ${ports.port_count}` : unavailable);
@@ -1320,6 +1179,7 @@
     if (!hourlySite) {
       setText("demand-scope", "Unavailable until an hourly frame arrives.");
       ["detail-actual", "detail-forecast", "detail-error", "detail-sessions"]
+        .concat(["detail-next-forecast"])
         .forEach(id => setText(id, unavailable));
       return;
     }
@@ -1331,9 +1191,19 @@
       ? unavailable : `${formatNumber(hourlySite.kwh_actual)} kWh`);
     setText("detail-forecast", hourlySite.kwh_pred == null
       ? unavailable : `${formatNumber(hourlySite.kwh_pred)} kWh`);
+    const nextForecast = state.energyData
+      && state.energyData.forecastByStation.get(String(station.id));
+    setText("detail-next-forecast", nextForecast == null
+      ? unavailable : `${formatNumber(nextForecast)} kWh`);
     setText("detail-error", hourlySite.abs_err == null
       ? unavailable : `${formatNumber(hourlySite.abs_err)} kWh`);
     setText("detail-sessions", hourlySite.sessions_started);
+    if (state.energyData && state.energyData.forecastHour) {
+      setText(
+        "demand-scope",
+        `${profileLabel} · next-hour target ${state.energyData.forecastHour}`
+      );
+    }
   }
 
   function selectStation(stationId) {
@@ -1560,6 +1430,10 @@
           kind: vehicle.k || "in",
           state: String(vehicle.state || "approaching"),
           stationId: vehicle.station_id == null ? null : String(vehicle.station_id),
+          destinationStationId: vehicle.destination_station_id == null
+            ? null : String(vehicle.destination_station_id),
+          speedKph: Number.isFinite(Number(vehicle.speed_kph))
+            ? Number(vehicle.speed_kph) : null,
           route,
           routeVersion,
           fromProgressFraction,
@@ -1685,18 +1559,7 @@
     if (vehicle.route && fraction !== null) {
       return routePoseAt(vehicle.route, fraction);
     }
-    if (!vehicle.duration) {
-      return { position: vehicle.to, bearing: vehicle.bearing };
-    }
-    const progress = clamp((now - vehicle.startedAt) / vehicle.duration, 0, 1);
-    const position = [
-      vehicle.from[0] + (vehicle.to[0] - vehicle.from[0]) * progress,
-      vehicle.from[1] + (vehicle.to[1] - vehicle.from[1]) * progress
-    ];
-    return {
-      position,
-      bearing: bearingBetween(vehicle.from, vehicle.to)
-    };
+    return { position: vehicle.to, bearing: vehicle.bearing };
   }
 
   function routePoseAt(route, fraction) {
@@ -1827,6 +1690,13 @@
           kind: vehicle.kind === "out" ? "out" : "in",
           state: vehicle.state,
           station_id: vehicle.stationId,
+          destination: vehicle.destinationStationId
+            ? (state.stations.find(station => (
+              String(station.id) === vehicle.destinationStationId
+            )) || {}).label || vehicle.destinationStationId
+            : "",
+          progress_fraction: progressAt(vehicle, now) ?? 1,
+          speed_kph: vehicle.speedKph,
           bearing: pose.bearing
         },
         geometry: { type: "Point", coordinates: [lon, lat] }
@@ -2295,7 +2165,6 @@
   window.addEventListener("beforeunload", () => {
     state.destroyed = true;
     if (state.reconnectTimer !== null) window.clearTimeout(state.reconnectTimer);
-    if (state.mapFallbackTimer !== null) window.clearTimeout(state.mapFallbackTimer);
     if (state.animationFrame !== null) window.cancelAnimationFrame(state.animationFrame);
     window.removeEventListener("resize", handleResize);
     document.removeEventListener("visibilitychange", handleVisibilityChange);

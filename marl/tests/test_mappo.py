@@ -1,3 +1,6 @@
+import csv
+import hashlib
+
 import numpy as np
 import pytest
 import torch
@@ -20,10 +23,12 @@ from marl.train_mappo import (
     TrainingRunConfig,
     _collect_training_episode,
     _evaluate_action_runner,
+    build_variable_resource_scenario,
     compare_policy_to_baseline,
     evaluate_policy,
     train,
 )
+from marl.variable_resource_experiment import load_heldout_candidate_scenarios
 
 
 def tiny_config(**overrides):
@@ -412,3 +417,179 @@ def test_oracle_forecasts_cannot_be_used_for_training(tmp_path):
             OracleForecast(),
             output_directory=tmp_path,
         )
+
+
+def test_variable_resource_scenario_is_reproducible_and_temporally_varying():
+    station_ids = ("A", "B", "C", "D", "E", "F")
+    capacities = {station: 75.0 + index * 10 for index, station in enumerate(station_ids)}
+    first = build_variable_resource_scenario(
+        station_ids,
+        capacities,
+        96,
+        100.0,
+        350.0,
+        np.random.default_rng(808),
+    )
+    second = build_variable_resource_scenario(
+        station_ids,
+        capacities,
+        96,
+        100.0,
+        350.0,
+        np.random.default_rng(808),
+    )
+
+    assert first == second
+    assert len(set(first.renewable_available_steps)) > 1
+    assert len(set(first.grid_capacity_steps)) > 1
+    assert min(first.renewable_available_steps) >= 0.0
+    assert max(first.renewable_available_steps) <= 100.0
+    assert min(first.grid_capacity_steps) >= 0.0
+    assert max(first.grid_capacity_steps) <= 350.0
+    assert first.resource_profile_name in {
+        "solar_mixed",
+        "wind_mixed",
+        "cloudy_low",
+        "high_renewable",
+    }
+
+
+def test_finetuning_from_compatible_checkpoint_saves_separate_metrics(tmp_path):
+    station_ids = ("A", "B", "C", "D", "E", "F")
+    capacities = {station: 100.0 for station in station_ids}
+    environment_config = MARLConfig(
+        station_ids=station_ids,
+        station_capacities=capacities,
+        renewable_availability=100.0,
+        grid_capacity=350.0,
+        normalize_observations=True,
+    )
+    checkpoint_dir = tmp_path / "original"
+    checkpoint_dir.mkdir()
+    checkpoint_path = checkpoint_dir / "mappo_final.pt"
+    original = MAPPO(6, len(OBSERVATION_FIELDS), config=tiny_config())
+    original.save_checkpoint(
+        checkpoint_path,
+        training_config={
+            "number_of_agents": 6,
+            "observation_size": len(OBSERVATION_FIELDS),
+            "action_dimension": 2,
+            "observation_fields": list(OBSERVATION_FIELDS),
+            "environment_normalization_enabled": True,
+            "station_ids": list(station_ids),
+        },
+        normalization_config={
+            "method": "environment-observation-scaling",
+            "configured": True,
+        },
+    )
+    initial_hash = hashlib.sha256(checkpoint_path.read_bytes()).hexdigest()
+
+    run_config = TrainingRunConfig(
+        seed=17,
+        total_episodes=1,
+        steps_per_episode=4,
+        evaluation_interval=1,
+        evaluation_episodes=1,
+        output_directory=str(tmp_path / "experiment"),
+    )
+    train(
+        environment_config,
+        tiny_config(rollout_length=4),
+        run_config,
+        PersistenceForecast(),
+        initial_checkpoint_path=checkpoint_path,
+        scenario_factory=lambda ids, caps, horizon, rng: build_variable_resource_scenario(
+            ids, caps, horizon, 100.0, 350.0, rng
+        ),
+    )
+
+    assert hashlib.sha256(checkpoint_path.read_bytes()).hexdigest() == initial_hash
+    experiment_dir = tmp_path / "experiment"
+    assert (experiment_dir / "mappo_final.pt").exists()
+    assert (experiment_dir / "training_metrics.csv").exists()
+    assert (experiment_dir / "evaluation_metrics.csv").exists()
+    _, checkpoint = MAPPO.load_checkpoint(experiment_dir / "mappo_final.pt")
+    assert checkpoint["training_config"]["initial_checkpoint_sha256"] == initial_hash
+
+
+def test_heldout_trace_labels_map_to_registry_actor_order(tmp_path):
+    trace_path = tmp_path / "candidate.csv"
+    reference_ids = (
+        "Bercy",
+        "Republique",
+        "Montparnasse",
+        "La Defense",
+        "Batignolles",
+        "Ivry",
+    )
+    entity_ids = (
+        "paris_bercy",
+        "paris_republique",
+        "paris_montparnasse",
+        "paris_la_defense",
+        "paris_batignolles",
+        "paris_ivry",
+    )
+    registry = [
+        {
+            "id": f"belib_site_{index + 1:02d}",
+            "agent_index": index,
+            "legacy_forecast_entity_id": entity_id,
+        }
+        for index, entity_id in enumerate(entity_ids)
+    ]
+    fields = (
+        "condition",
+        "forecast_target_contract_status",
+        "forecast_model_name",
+        "seed",
+        "scenario_id",
+        "station_id",
+        "hour_index",
+        "current_demand_kwh",
+        "forecast_demand_kwh",
+        "actual_demand_kwh",
+        "renewable_available_kwh",
+    )
+    with trace_path.open("w", newline="", encoding="utf-8") as output:
+        writer = csv.DictWriter(output, fieldnames=fields)
+        writer.writeheader()
+        for seed in (32000, 32001, 32002):
+            for hour in range(24):
+                for index, reference_id in enumerate(reference_ids):
+                    writer.writerow({
+                        "condition": "synthetic_candidate",
+                        "forecast_target_contract_status": "verified_for_synthetic_simulation",
+                        "forecast_model_name": "Synthetic-domain Hurdle-XGBoost",
+                        "seed": seed,
+                        "scenario_id": "test",
+                        "station_id": reference_id,
+                        "hour_index": hour,
+                        "current_demand_kwh": index,
+                        "forecast_demand_kwh": index + 10,
+                        "actual_demand_kwh": index + 20,
+                        "renewable_available_kwh": 30,
+                    })
+
+    scenarios = load_heldout_candidate_scenarios(trace_path, registry)
+
+    assert len(scenarios) == 3
+    _, episode, forecasts = scenarios[0]
+    assert episode.initial_demand["belib_site_01"] == 0
+    assert episode.initial_demand["belib_site_06"] == 5
+    assert forecasts[0]["belib_site_01"] == 10
+    assert forecasts[0]["belib_site_06"] == 15
+
+
+def test_heldout_trace_rejects_mismatched_registry_actor_order(tmp_path):
+    registry = [
+        {
+            "id": f"belib_site_{index + 1:02d}",
+            "agent_index": index,
+            "legacy_forecast_entity_id": f"wrong_entity_{index}",
+        }
+        for index in range(6)
+    ]
+    with pytest.raises(ValueError, match="registry actor order"):
+        load_heldout_candidate_scenarios(tmp_path / "missing.csv", registry)

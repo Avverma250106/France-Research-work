@@ -7,10 +7,13 @@ demand.
 """
 
 import numpy as np
+import json
+from pathlib import Path
 
 from marl.config import MAX_STATIONS
 
 from . import synth
+from .acquire_paris_geography import point_in_boundary
 from .station_provider import DATASET_CONFIG, load_station_catalog
 
 # entity_id -> (label, centre lon/lat, n stations, rated kW, spread in degrees)
@@ -24,6 +27,80 @@ SITES = {
 }
 
 CENTRE = (2.3400, 48.8600)
+PARIS_REGISTRY = Path("artifacts/paris_geography/stations.json")
+PARIS_BOUNDARY = Path("artifacts/paris_geography/arrondissements.geojson")
+
+
+def build_paris_belib(
+    registry_path=PARIS_REGISTRY,
+    boundary_path=PARIS_BOUNDARY,
+):
+    """Load the preserved six-site Belib registry in original actor order."""
+    registry_path = Path(registry_path)
+    boundary_path = Path(boundary_path)
+    if not registry_path.exists() or not boundary_path.exists():
+        raise FileNotFoundError(
+            "The local six-site Paris geography is incomplete. Run "
+            "`python -m sim.acquire_paris_geography` to fetch the station "
+            "registry and official boundary."
+        )
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    boundary = json.loads(boundary_path.read_text(encoding="utf-8"))
+    metadata = registry.get("metadata", {})
+    stations = registry.get("stations")
+    if not isinstance(stations, list) or len(stations) != MAX_STATIONS:
+        raise ValueError(
+            f"The Paris Belib registry must contain exactly {MAX_STATIONS} sites."
+        )
+    stations = sorted(stations, key=lambda station: int(station["agent_index"]))
+    expected_order = list(range(MAX_STATIONS))
+    if [int(station["agent_index"]) for station in stations] != expected_order:
+        raise ValueError("Paris Belib registry has a non-contiguous MAPPO actor order.")
+    if len({str(station["id"]) for station in stations}) != MAX_STATIONS:
+        raise ValueError("Paris Belib registry contains duplicate simulation IDs.")
+    if len({str(station["source_station_id"]) for station in stations}) != MAX_STATIONS:
+        raise ValueError("Paris Belib registry must contain six distinct official sites.")
+
+    features = boundary.get("features", [])
+    for station in stations:
+        lon, lat = float(station["lon"]), float(station["lat"])
+        if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+            raise ValueError(f"Station {station['id']} has invalid coordinates.")
+        if not point_in_boundary(lon, lat, features):
+            raise ValueError(
+                f"Station {station['id']} is outside the official Paris boundary."
+            )
+        if not str(station.get("address", "")).strip():
+            raise ValueError(f"Station {station['id']} has no source address.")
+        if not station.get("entity_id") or not station.get("legacy_forecast_entity_id"):
+            raise ValueError(
+                f"Station {station['id']} has no preserved forecast entity mapping."
+            )
+        if station["entity_id"] != station["legacy_forecast_entity_id"]:
+            raise ValueError(
+                f"Station {station['id']} does not preserve its forecast entity ID."
+            )
+        if station.get("capacity_source") != "synthetic_modeled_assumption":
+            raise ValueError(
+                f"Station {station['id']} must disclose its modeled capacity source."
+            )
+        station["station_source"] = "paris_data_belib"
+        station["capacity_source"] = "synthetic_modeled_assumption"
+        station["n_points_source"] = "paris_data_belib"
+        station["port_power_source"] = "paris_data_point_nominal_ratings"
+
+    sites = [
+        {
+            "entity_id": station["entity_id"],
+            "label": station["label"],
+            "lon": float(station["lon"]),
+            "lat": float(station["lat"]),
+            "n_stations": 1,
+            "profile_source": "synthetic demand profile assigned to Belib site",
+        }
+        for station in stations
+    ]
+    return sites, stations, metadata
 
 
 def build(seed=11, *, mode="synthetic", dataset="paris", **provider_options):

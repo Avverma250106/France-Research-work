@@ -54,7 +54,9 @@ class MAPPOController:
         }
         self.capacity_sources = {
             station_id: (
-                "osm_tagged"
+                str(station.get("capacity_source"))
+                if station.get("capacity_source")
+                else "osm_tagged"
                 if station.get("rated_kw") is not None
                 else "estimated_default_7.4_kw_per_point"
             )
@@ -85,6 +87,12 @@ class MAPPOController:
     @staticmethod
     def _capacity_kwh(station: Mapping[str, object]) -> float:
         tagged_kw = station.get("rated_kw")
+        if station.get("capacity_source") == "synthetic_modeled_assumption":
+            if tagged_kw is None:
+                raise ValueError(
+                    f"Station {station.get('id')} has no modeled site capacity."
+                )
+            return float(tagged_kw)
         per_point_kw = float(tagged_kw) if tagged_kw is not None else 7.4
         point_count = max(1, int(station.get("n_points") or 1))
         return per_point_kw * point_count
@@ -134,6 +142,10 @@ class MAPPOController:
         self,
         current_demand: Mapping[str, float],
         forecast: Mapping[str, float],
+        *,
+        renewable_available: float = RENEWABLE_AVAILABILITY_KWH,
+        renewable_available_next: float | None = None,
+        current_grid_load_next: float = 0.0,
     ) -> dict:
         """Close the prior hourly allocation, then plan the next hour."""
         if set(current_demand) != set(self.station_ids):
@@ -141,29 +153,42 @@ class MAPPOController:
         if set(forecast) != set(self.station_ids):
             raise ValueError("Forecast IDs must match the selected station IDs.")
 
+        next_renewable = (
+            renewable_available
+            if renewable_available_next is None
+            else renewable_available_next
+        )
         if not self._initialized:
-            observations, _ = self.environment.reset(
+            self.environment.reset(
                 current_demand,
                 forecast,
-                renewable_available=RENEWABLE_AVAILABILITY_KWH,
+                renewable_available=renewable_available,
                 grid_capacity=GRID_CAPACITY_KWH,
                 forecast_source="model",
             )
             self._initialized = True
             completed = None
+            action = self.plan_action(
+                current_demand,
+                forecast,
+                renewable_available=renewable_available,
+            )
         else:
             _, _, completed = self.environment.step(
                 self._pending_action,
                 self._pending_forecast,
                 lambda: dict(current_demand),
                 forecast_source="model",
+                renewable_available_next=next_renewable,
+                current_grid_load_next=current_grid_load_next,
             )
             self.last_step = completed
-            observations = self.environment.observe(
-                forecast, forecast_source="model"
+            action = self.plan_action(
+                current_demand,
+                forecast,
+                renewable_available=next_renewable,
             )
 
-        action = self.plan_action(current_demand, forecast)
         completed_allocations = completed["allocations"] if completed else {}
         return {
             "station_count": len(self.station_ids),
@@ -173,7 +198,12 @@ class MAPPOController:
             "current_demand": dict(current_demand),
             "capacity_kwh": dict(self.capacities),
             "capacity_source": dict(self.capacity_sources),
-            "renewable_availability_kwh": RENEWABLE_AVAILABILITY_KWH,
+            "renewable_availability_kwh": (
+                completed["renewable_available"]
+                if completed is not None
+                else self.environment.renewable_available
+            ),
+            "next_hour_renewable_availability_kwh": self.environment.renewable_available,
             "grid_capacity_kwh": GRID_CAPACITY_KWH,
             "next_hour_plan": action,
             "planned_renewable_request": {

@@ -155,6 +155,7 @@ class HurdleForecastAdapter:
         self.current_demand = latest
         self._pending_target_hour: pd.Timestamp | None = None
         self.last_forecast_timestamp: pd.Timestamp | None = None
+        self.last_probabilities: dict[str, float] | None = None
         return dict(latest)
 
     def forecast(
@@ -194,12 +195,16 @@ class HurdleForecastAdapter:
                 "Feature timestamp does not match the next state hour."
             )
 
-        predictions, _ = self.model.predict(rows)
+        predictions, probabilities = self.model.predict(rows)
         if len(predictions) != len(rows):
             raise ValueError("The hurdle model returned a mismatched prediction count.")
         by_entity = {
             str(entity_id): float(prediction)
             for entity_id, prediction in zip(rows["entity_id"], predictions)
+        }
+        prob_by_entity = {
+            str(entity_id): float(prob)
+            for entity_id, prob in zip(rows["entity_id"], probabilities)
         }
         forecast = {
             station_id: by_entity[entity_id]
@@ -207,6 +212,10 @@ class HurdleForecastAdapter:
         }
         if not np.isfinite(list(forecast.values())).all():
             raise ValueError("Hurdle model returned a non-finite demand prediction.")
+        self.last_probabilities = {
+            station_id: prob_by_entity[entity_id]
+            for station_id, entity_id in self.station_to_entity.items()
+        }
         self._pending_target_hour = prediction_hour
         self.last_forecast_timestamp = prediction_hour
         return forecast

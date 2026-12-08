@@ -5,10 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#081116">
   <title>Paris Smart City Digital Twin</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+  <link rel="stylesheet" href="/static/vendor/maplibre-gl/maplibre-gl.css">
   <link rel="stylesheet" href="/static/twin.css">
 </head>
 <body>
@@ -99,17 +96,19 @@
         <div class="panel-footnote">
           <details class="methodology-note">
             <summary><span class="footnote-mark" aria-hidden="true">i</span> About this simulation</summary>
-            <p>Mobility, demand, generation, and energy infrastructure are modelled research scenarios.
-              Displayed values are simulation outputs, not measurements from real Paris assets or the
-              electricity grid. Map tiles provide geographic context only.</p>
+            <p>Belib' station locations are from the City of Paris public EV charging dataset.
+              Paris road geometry is from OpenStreetMap contributors. Vehicle journeys, charging
+              demand, renewable generation, grid conditions and energy assets are modeled scenarios,
+              not live measurements. Station site capacities are synthetic assumptions; point-level
+              nominal power comes from the source dataset.</p>
           </details>
         </div>
       </aside>
 
       <section class="map-stage" aria-label="Interactive Paris simulation map">
         <div id="map" role="application" aria-label="Map showing the simulation's stations, demand sites, routes and vehicles"></div>
-        <div class="map-fallback-note" id="map-fallback-note" role="status" hidden>
-          OFFLINE MAP · LOCAL SCHEMATIC · SIMULATION POSITIONS AND ROUTES
+        <div class="map-offline-note" id="map-offline-note" role="status">
+          OFFLINE MAP · LOCALLY CACHED PARIS ROADS · SIMULATED VEHICLES
         </div>
         <div class="energy-network" id="energy-network" data-visible="true" aria-label="Logical energy allocation links">
           <canvas id="energy-flow-canvas" aria-hidden="true"></canvas>
@@ -187,6 +186,8 @@
             <div><dt>Total station demand</dt><dd id="system-total-demand">Unavailable</dd></div>
             <div><dt>Energy served</dt><dd id="system-energy-served">Unavailable</dd></div>
             <div><dt>Unserved demand</dt><dd id="system-energy-unserved">Unavailable</dd></div>
+            <div><dt>Renewable utilization</dt><dd id="system-renewable-utilization">Unavailable</dd></div>
+            <div><dt>Completed reward</dt><dd id="system-reward">Unavailable</dd></div>
             <div><dt>Charging network utilization</dt><dd id="system-port-occupancy">Unavailable</dd></div>
           </dl>
           <div class="energy-legend" aria-label="Energy flow legend">
@@ -201,9 +202,13 @@
           <div class="section-title"><span>SELECTED STATION</span><span class="section-rule"></span></div>
           <h3 id="detail-label">Select a station</h3>
           <p class="detail-id" id="detail-id">Station details will appear here.</p>
+          <p class="detail-id" id="detail-official-id">Official station ID unavailable</p>
           <dl class="detail-grid">
-            <div><dt>Rated power</dt><dd id="detail-power">Unavailable</dd></div>
+            <div class="detail-wide"><dt>Address</dt><dd id="detail-address">Unavailable</dd></div>
+            <div><dt>Arrondissement</dt><dd id="detail-arrondissement">Unavailable</dd></div>
+            <div><dt>Modeled site capacity</dt><dd id="detail-power">Unavailable</dd></div>
             <div><dt>Charging points</dt><dd id="detail-points">Unavailable</dd></div>
+            <div><dt>Point nominal power</dt><dd id="detail-point-power">Unavailable</dd></div>
             <div><dt>Ports occupied</dt><dd id="detail-occupied-ports">Unavailable</dd></div>
             <div><dt>Vehicles queued</dt><dd id="detail-queued-vehicles">Unavailable</dd></div>
             <div><dt>Capacity / available</dt><dd id="detail-capacity-available">Unavailable</dd></div>
@@ -213,12 +218,13 @@
             <div class="detail-wide"><dt>Operator</dt><dd id="detail-operator">Unavailable</dd></div>
           </dl>
 
-          <div class="section-title demand-title"><span>DEMAND PROFILE · LATEST HOUR</span><span class="section-rule"></span></div>
+          <div class="section-title demand-title"><span>DEMAND PROFILE · COMPLETED AND NEXT HOUR</span><span class="section-rule"></span></div>
           <p class="detail-id" id="demand-scope">Data is unavailable until an hourly frame arrives.</p>
           <dl class="demand-grid">
             <div><dt>Actual</dt><dd id="detail-actual">Unavailable</dd></div>
-            <div><dt>Forecast</dt><dd id="detail-forecast">Unavailable</dd></div>
-            <div><dt>Absolute error</dt><dd id="detail-error">Unavailable</dd></div>
+            <div><dt>Completed-hour forecast</dt><dd id="detail-forecast">Unavailable</dd></div>
+            <div><dt>Next-hour forecast · MAPPO input</dt><dd id="detail-next-forecast">Unavailable</dd></div>
+            <div><dt>Completed-hour absolute error</dt><dd id="detail-error">Unavailable</dd></div>
             <div><dt>Sessions started</dt><dd id="detail-sessions">Unavailable</dd></div>
           </dl>
 
@@ -261,7 +267,7 @@
     </footer>
   </div>
 
-  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="/static/vendor/maplibre-gl/maplibre-gl.js"></script>
   <script src="/static/twin.js"></script>
 </body>
 </html>

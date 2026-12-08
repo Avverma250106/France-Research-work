@@ -251,13 +251,12 @@ def test_six_agent_mappo_accepts_exploratory_forecasts_without_checkpoint_change
     )
 
 
-def test_synthetic_engine_uses_warmup_and_forecasts_into_six_agent_mappo(monkeypatch):
+def test_synthetic_engine_uses_warmup_and_forecasts_into_six_agent_mappo():
     checkpoint = ARTIFACTS / "marl" / "mappo_final.pt"
     if not checkpoint.is_file() or not (ARTIFACTS / "clf.ubj").is_file():
         pytest.skip("Local Hurdle artifacts or MAPPO checkpoint are not available.")
-    from sim.engine import Engine, RoadNetwork
+    from sim.engine import Engine
 
-    monkeypatch.setattr(RoadNetwork, "load", lambda: None)
     engine = Engine(ModelService())
     engine.set_allocation_strategy("mappo")
     current = engine._distribute_profile_demand(engine.last_actual)
@@ -282,15 +281,13 @@ def test_synthetic_engine_uses_warmup_and_forecasts_into_six_agent_mappo(monkeyp
 
 
 def test_synthetic_engine_keeps_observations_ready_across_hourly_steps(
-    monkeypatch,
 ):
     if not (ARTIFACTS / "marl" / "mappo_final.pt").is_file() or not (
         ARTIFACTS / "clf.ubj"
     ).is_file():
         pytest.skip("Local Hurdle artifacts or MAPPO checkpoint are not available.")
-    from sim.engine import Engine, RoadNetwork
+    from sim.engine import Engine
 
-    monkeypatch.setattr(RoadNetwork, "load", lambda: None)
     engine = Engine(ModelService())
     assert engine.allocation_strategy == "mappo"
 

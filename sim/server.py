@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .engine import Engine, MAPPOInferenceError, SIM_HOUR_WALL_SECONDS
-from .model_service import ModelService
+from .model_service import load_forecast_model
 from .station_provider import DATASET_CONFIG
 from marl.config import MAX_STATIONS
 
@@ -66,9 +66,9 @@ def _engine_for(model, dataset, station_mode="synthetic"):
 
 
 def _boot():
-    model = ModelService()
     station_mode = os.environ.get("SIM_STATION_MODE", "synthetic").strip().lower()
     dataset = os.environ.get("SIM_DATASET", "paris").strip().lower()
+    model = load_forecast_model(dataset, station_mode)
     return model, _engine_for(model, dataset, station_mode)
 
 
@@ -239,6 +239,25 @@ async def digital_twin():
     return FileResponse(STATIC / "twin.html")
 
 
+@app.get("/api/roads.geojson")
+async def paris_road_geometry():
+    engine = state["engine"]
+    if engine is None:
+        raise HTTPException(
+            status_code=503,
+            detail=state["error"] or "Paris road graph is not available.",
+        )
+    if not engine.routed:
+        raise HTTPException(
+            status_code=404,
+            detail="This simulation has no locally cached OSM road graph.",
+        )
+    return JSONResponse(
+        engine.road.geojson(),
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 @app.get("/favicon.ico")
 async def favicon():
     # Avoids a 404 per page load cluttering the server log.
@@ -405,11 +424,15 @@ async def select_station_dataset(payload: dict):
         raise HTTPException(status_code=503, detail="The model is not available.")
     async with location_switch_lock:
         try:
+            new_model = await asyncio.to_thread(
+                load_forecast_model, dataset, mode
+            )
             new_engine = await asyncio.to_thread(
-                _engine_for, state["model"], dataset, mode
+                _engine_for, new_model, dataset, mode
             )
         except (OSError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        state["model"] = new_model
         state["engine"] = new_engine
         state["status"] = "running"
         state["error"] = None

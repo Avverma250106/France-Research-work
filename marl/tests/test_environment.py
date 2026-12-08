@@ -184,6 +184,71 @@ def test_station_capacity_constrains_combined_allocation():
     assert info["station_capacity_violation"]["A"] == pytest.approx(3.0)
 
 
+def test_joint_station_projection_preserves_renewable_grid_request_ratio():
+    env, _, forecast, _, _ = started_env(
+        station_ids=("A",),
+        capacities={"A": 100.0},
+        renewable=200.0,
+        grid=200.0,
+        forecast={"A": 50.0},
+    )
+    _, _, info = step(
+        env,
+        forecast,
+        {"A": {"renewable": 100.0, "grid": 10.0}},
+        {"A": 50.0},
+    )
+
+    allocation = info["allocations"]["A"]
+    diagnostics = info["projection_diagnostics"]["A"]
+    assert allocation["renewable"] == pytest.approx(50.0 * 100.0 / 110.0)
+    assert allocation["grid"] == pytest.approx(50.0 * 10.0 / 110.0)
+    assert allocation["renewable"] / allocation["grid"] == pytest.approx(10.0)
+    assert diagnostics["demand_limit_projection_kwh"] == pytest.approx(60.0)
+    assert diagnostics["station_capacity_projection_kwh"] == pytest.approx(0.0)
+    assert diagnostics["renewable_resource_projection_kwh"] == pytest.approx(0.0)
+    assert diagnostics["grid_resource_projection_kwh"] == pytest.approx(0.0)
+    assert diagnostics["projection_magnitude_kwh"] == pytest.approx(60.0)
+
+
+def test_projection_diagnostics_separate_local_and_shared_resource_limits():
+    env, _, forecast, _, _ = started_env(
+        station_ids=("A", "B"),
+        capacities={"A": 100.0, "B": 30.0},
+        renewable=40.0,
+        grid=15.0,
+        forecast={"A": 50.0, "B": 60.0},
+    )
+    _, _, info = step(
+        env,
+        forecast,
+        {
+            "A": {"renewable": 100.0, "grid": 10.0},
+            "B": {"renewable": 30.0, "grid": 30.0},
+        },
+        {"A": 50.0, "B": 60.0},
+    )
+
+    diagnostics = info["projection_diagnostics"]
+    assert diagnostics["A"]["demand_limit_projection_kwh"] == pytest.approx(60.0)
+    assert diagnostics["A"]["station_capacity_projection_kwh"] == pytest.approx(0.0)
+    assert diagnostics["B"]["demand_limit_projection_kwh"] == pytest.approx(0.0)
+    assert diagnostics["B"]["station_capacity_projection_kwh"] == pytest.approx(30.0)
+    assert sum(
+        row["renewable_resource_projection_kwh"] for row in diagnostics.values()
+    ) == pytest.approx(info["renewable_excess_request"])
+    assert sum(
+        row["grid_resource_projection_kwh"] for row in diagnostics.values()
+    ) == pytest.approx(info["grid_excess_request"])
+    for row in diagnostics.values():
+        assert row["projection_magnitude_kwh"] == pytest.approx(
+            row["demand_limit_projection_kwh"]
+            + row["station_capacity_projection_kwh"]
+            + row["renewable_resource_projection_kwh"]
+            + row["grid_resource_projection_kwh"]
+        )
+
+
 def test_forecast_underestimation_is_penalized_by_realized_unserved_demand():
     reward = RewardConfig(
         renewable_usage_reward=0,
@@ -395,7 +460,13 @@ def test_oracle_forecast_requires_explicit_upper_bound_opt_in():
     assert info["forecast_source"] == "oracle"
 
 
-def test_reset_override_values_are_used_for_observation_normalization():
+@pytest.mark.parametrize(
+    ("renewable_available", "expected_normalized_value"),
+    [(100.0, 1.0), (25.0, 0.25), (8.0, 0.08)],
+)
+def test_renewable_observation_uses_configured_training_scale(
+    renewable_available, expected_normalized_value
+):
     env = make_env(
         station_ids=("A",),
         capacities={"A": 10},
@@ -406,13 +477,15 @@ def test_reset_override_values_are_used_for_observation_normalization():
     observations, _ = env.reset(
         {"A": 2},
         {"A": 5},
-        renewable_available=8,
+        renewable_available=renewable_available,
         grid_capacity=20,
         current_grid_load=5,
     )
-    assert observations["A"]["renewable_available"] == pytest.approx(1.0)
-    assert observations["A"]["remaining_grid_capacity"] == pytest.approx(0.75)
-    assert observations["A"]["current_grid_load"] == pytest.approx(0.25)
+    assert observations["A"]["renewable_available"] == pytest.approx(
+        expected_normalized_value
+    )
+    assert observations["A"]["remaining_grid_capacity"] == pytest.approx(0.075)
+    assert observations["A"]["current_grid_load"] == pytest.approx(0.025)
 
 
 def test_baseline_proportion_is_correct_without_capacity_limits():
@@ -506,3 +579,38 @@ def test_baseline_and_environment_apply_identical_remaining_grid_budget():
 def test_reward_coefficients_are_nonnegative_and_configurable():
     with pytest.raises(ValueError, match="non-negative"):
         RewardConfig(unused_energy_penalty=-1)
+
+
+def test_variable_grid_availability_uses_fixed_training_normalization_reference():
+    env = EnergyManagementEnv(MARLConfig(
+        station_ids=("A",),
+        station_capacities={"A": 100.0},
+        renewable_availability=100.0,
+        grid_capacity=350.0,
+        normalize_observations=True,
+    ))
+    forecast = {"A": 10.0}
+    observations, _ = env.reset(
+        {"A": 5.0},
+        forecast,
+        renewable_available=25.0,
+        grid_capacity=175.0,
+        forecast_source="persistence",
+    )
+    assert observations["A"]["renewable_available"] == pytest.approx(0.25)
+    assert observations["A"]["remaining_grid_capacity"] == pytest.approx(0.5)
+
+    env.step(
+        {"A": {"renewable": 0.0, "grid": 10.0}},
+        forecast,
+        lambda: {"A": 5.0},
+        forecast_source="persistence",
+        renewable_available_next=50.0,
+        grid_capacity_next=87.5,
+    )
+    next_observations = env.observe(
+        forecast,
+        forecast_source="persistence",
+    )
+    assert next_observations["A"]["renewable_available"] == pytest.approx(0.5)
+    assert next_observations["A"]["remaining_grid_capacity"] == pytest.approx(0.25)

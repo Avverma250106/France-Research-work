@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "devDependencies": {
+    "maplibre-gl": "4.7.1"
+  }
+}

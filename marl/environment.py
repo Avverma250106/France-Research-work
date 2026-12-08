@@ -124,8 +124,10 @@ class EnergyManagementEnv:
                 "current_grid_load": self.current_grid_load,
             }
             if self.config.normalize_observations:
-                renewable_scale = max(self.renewable_available, 1.0)
-                grid_scale = max(self.grid_capacity, 1.0)
+                renewable_scale = max(
+                    self.config.renewable_availability, 1.0
+                )
+                grid_scale = max(self.config.grid_capacity, 1.0)
                 raw["predicted_demand"] /= max(capacity, 1.0)
                 raw["current_demand"] /= max(capacity, 1.0)
                 raw["charging_capacity"] = 1.0 if capacity > 0 else 0.0
@@ -143,6 +145,7 @@ class EnergyManagementEnv:
         *,
         forecast_source: str | None = None,
         renewable_available_next: float | None = None,
+        grid_capacity_next: float | None = None,
         current_grid_load_next: float = 0.0,
     ):
         if not self._reset:
@@ -166,6 +169,10 @@ class EnergyManagementEnv:
             station_violations,
             forecast_demand_violations,
         ) = self._project_station_limits(requested, predictions)
+        local_projected = {
+            station_id: dict(allocation)
+            for station_id, allocation in projected.items()
+        }
 
         requested_renewable_by_station = {
             station_id: allocation["renewable"]
@@ -175,10 +182,11 @@ class EnergyManagementEnv:
         renewable_excess_request = max(
             requested_renewable - self.renewable_available, 0.0
         )
+        renewable_scale = 1.0
         if requested_renewable > self.renewable_available and requested_renewable > 0:
-            factor = self.renewable_available / requested_renewable
+            renewable_scale = self.renewable_available / requested_renewable
             for allocation in projected.values():
-                allocation["renewable"] *= factor
+                allocation["renewable"] *= renewable_scale
 
         requested_grid_by_station = {
             station_id: allocation["grid"]
@@ -187,10 +195,11 @@ class EnergyManagementEnv:
         requested_grid = sum(requested_grid_by_station.values())
         remaining_grid = self.remaining_grid_capacity
         grid_excess_request = max(requested_grid - remaining_grid, 0.0)
+        grid_scale = 1.0
         if requested_grid > remaining_grid and requested_grid > 0:
-            factor = remaining_grid / requested_grid
+            grid_scale = remaining_grid / requested_grid
             for allocation in projected.values():
-                allocation["grid"] *= factor
+                allocation["grid"] *= grid_scale
 
         allocations = {
             station_id: {
@@ -202,6 +211,55 @@ class EnergyManagementEnv:
             }
             for station_id in self.station_ids
         }
+        projection_diagnostics = {}
+        for station_id in self.station_ids:
+            raw = requested[station_id]
+            local = local_projected[station_id]
+            final = allocations[station_id]
+            capacity = self.station_capacities[station_id]
+            forecast_demand = predictions[station_id]
+            station_limit = min(capacity, forecast_demand)
+            raw_total = raw["renewable"] + raw["grid"]
+            local_total = local["renewable"] + local["grid"]
+            final_total = final["allocated_energy"]
+            local_projection = max(raw_total - local_total, 0.0)
+            demand_is_limiting = forecast_demand <= capacity
+            renewable_resource_projection = max(
+                local["renewable"] - final["renewable"], 0.0
+            )
+            grid_resource_projection = max(
+                local["grid"] - final["grid"], 0.0
+            )
+            projection_diagnostics[station_id] = {
+                "raw_renewable_request_kwh": raw["renewable"],
+                "raw_grid_request_kwh": raw["grid"],
+                "requested_energy_kwh": raw_total,
+                "station_capacity_kwh": capacity,
+                "forecast_demand_kwh": forecast_demand,
+                "station_limit_kwh": station_limit,
+                "renewable_available_kwh": self.renewable_available,
+                "remaining_grid_capacity_kwh": remaining_grid,
+                "renewable_after_local_limit_kwh": local["renewable"],
+                "grid_after_local_limit_kwh": local["grid"],
+                "renewable_scale_for_shared_resource": renewable_scale,
+                "grid_scale_for_shared_resource": grid_scale,
+                "demand_limit_projection_kwh": (
+                    local_projection if demand_is_limiting else 0.0
+                ),
+                "station_capacity_projection_kwh": (
+                    local_projection if not demand_is_limiting else 0.0
+                ),
+                "renewable_resource_projection_kwh": renewable_resource_projection,
+                "grid_resource_projection_kwh": grid_resource_projection,
+                "renewable_request_projection_kwh": max(
+                    raw["renewable"] - final["renewable"], 0.0
+                ),
+                "grid_request_projection_kwh": max(
+                    raw["grid"] - final["grid"], 0.0
+                ),
+                "allocated_energy_kwh": final_total,
+                "projection_magnitude_kwh": max(raw_total - final_total, 0.0),
+            }
         for allocation in allocations.values():
             allocation["delivered_energy"] = allocation["allocated_energy"]
 
@@ -250,9 +308,14 @@ class EnergyManagementEnv:
         next_renewable = self.renewable_available if renewable_available_next is None else (
             self._resource_value(renewable_available_next, "renewable_available_next")
         )
+        next_grid_capacity = (
+            self.grid_capacity
+            if grid_capacity_next is None
+            else self._resource_value(grid_capacity_next, "grid_capacity_next")
+        )
         next_grid_load = self._resource_value(current_grid_load_next, "current_grid_load_next")
-        if next_grid_load > self.grid_capacity:
-            raise ValueError("current_grid_load_next cannot exceed grid_capacity.")
+        if next_grid_load > next_grid_capacity:
+            raise ValueError("current_grid_load_next cannot exceed grid_capacity_next.")
 
         rewards, reward_components = self._rewards(
             allocations,
@@ -268,10 +331,37 @@ class EnergyManagementEnv:
         actual_served_total = sum(actual_energy_served.values())
         actual_unserved_total = sum(actual_unserved_by_station.values())
         unused_total = sum(unused_by_station.values())
+        renewable_used_total = sum(renewable_used_by_station.values())
+        grid_used_total = sum(grid_used_by_station.values())
+        curtailed_allocated_renewable = sum(
+            max(allocations[s]["renewable"] - renewable_used_by_station[s], 0.0)
+            for s in self.station_ids
+        )
+        curtailed_allocated_grid = sum(
+            max(allocations[s]["grid"] - grid_used_by_station[s], 0.0)
+            for s in self.station_ids
+        )
+        unallocated_renewable = max(
+            self.renewable_available - renewable_allocated_total, 0.0
+        )
+        unused_renewable_available = max(
+            self.renewable_available - renewable_used_total, 0.0
+        )
+        station_utilization_by_station = {
+            station_id: (
+                actual_energy_served[station_id] / self.station_capacities[station_id]
+                if self.station_capacities[station_id] > 0
+                else 0.0
+            )
+            for station_id in self.station_ids
+        }
+        grid_load_after = self.current_grid_load + grid_allocated_total
+        realized_grid_load = self.current_grid_load + grid_used_total
         info = {
             "time_step": self.time_step + 1,
             "forecast_source": source,
             "allocations": allocations,
+            "projection_diagnostics": projection_diagnostics,
             "forecast_demand": dict(predictions),
             "actual_demand_next": dict(actuals),
             "forecast_unserved": sum(forecast_unserved_by_station.values()),
@@ -284,6 +374,10 @@ class EnergyManagementEnv:
             "grid_used_by_station": grid_used_by_station,
             "unused_or_curtailed_energy": unused_total,
             "unused_or_curtailed_by_station": unused_by_station,
+            "unallocated_renewable": unallocated_renewable,
+            "unused_renewable_available": unused_renewable_available,
+            "curtailed_allocated_renewable": curtailed_allocated_renewable,
+            "curtailed_allocated_grid": curtailed_allocated_grid,
             "allocated_energy": allocated_total,
             "allocated_energy_by_station": {
                 station_id: allocation["allocated_energy"]
@@ -291,8 +385,8 @@ class EnergyManagementEnv:
             },
             "renewable_allocated": renewable_allocated_total,
             "grid_allocated": grid_allocated_total,
-            "renewable_used": sum(renewable_used_by_station.values()),
-            "grid_used": sum(grid_used_by_station.values()),
+            "renewable_used": renewable_used_total,
+            "grid_used": grid_used_total,
             "served_demand": actual_served_total,
             "unserved_demand": actual_unserved_total,
             "unused_energy": unused_total,
@@ -300,7 +394,19 @@ class EnergyManagementEnv:
             "total_grid_capacity": self.grid_capacity,
             "current_grid_load": self.current_grid_load,
             "remaining_grid_capacity": remaining_grid,
-            "grid_load_after": self.current_grid_load + grid_allocated_total,
+            "grid_load_after": grid_load_after,
+            "realized_grid_load": realized_grid_load,
+            "grid_utilization": (
+                realized_grid_load / self.grid_capacity
+                if self.grid_capacity > 0
+                else 0.0
+            ),
+            "grid_allocated_utilization": (
+                grid_load_after / self.grid_capacity
+                if self.grid_capacity > 0
+                else 0.0
+            ),
+            "station_utilization_by_station": station_utilization_by_station,
             "grid_excess_request": grid_excess_request,
             "renewable_excess_request": renewable_excess_request,
             "grid_violation": grid_excess_request,
@@ -320,6 +426,7 @@ class EnergyManagementEnv:
 
         self.current_demand = actuals
         self.renewable_available = next_renewable
+        self.grid_capacity = next_grid_capacity
         self.current_grid_load = next_grid_load
         self.time_step = info["time_step"]
         self._current_forecast = None
@@ -354,14 +461,11 @@ class EnergyManagementEnv:
         for station_id in self.station_ids:
             action = requested[station_id]
             local_limit = min(predictions[station_id], self.station_capacities[station_id])
-            renewable = min(action["renewable"], local_limit)
-            grid = min(action["grid"], local_limit)
-            combined = renewable + grid
+            combined = action["renewable"] + action["grid"]
+            factor = min(local_limit / combined, 1.0) if combined > 0 else 1.0
+            renewable = action["renewable"] * factor
+            grid = action["grid"] * factor
             station_violation = max(combined - local_limit, 0.0)
-            if station_violation > 0:
-                factor = local_limit / combined if combined else 0.0
-                renewable *= factor
-                grid *= factor
             projected[station_id] = {"renewable": renewable, "grid": grid}
             total_requested = action["renewable"] + action["grid"]
             capacity_violations[station_id] = max(

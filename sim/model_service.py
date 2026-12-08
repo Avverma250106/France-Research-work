@@ -6,6 +6,7 @@ can silently reorder or drop features.
 """
 
 import json
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -14,6 +15,9 @@ from xgboost import XGBClassifier, XGBRegressor
 import pipeline as P
 
 ART = Path("artifacts")
+CANDIDATE_ART = Path("artifacts/forecast_improvements/stage10_synthetic_adaptation")
+CANDIDATE_ID = "stage10_synthetic_domain_hurdle_v1"
+FORECAST_MODEL_CHOICES = {"auto", "original", "synthetic_candidate"}
 OPERATING_MODES = {"validated_forecast", "exploratory_out_of_domain"}
 
 
@@ -59,6 +63,10 @@ class ModelService:
             self.meta.get("target_contract_status", "unknown")
         )
         self.model_name = str(self.meta.get("model_name", "Hurdle-XGBoost"))
+        self.candidate_id = self.meta.get("candidate_id")
+        self.model_selection = (
+            "synthetic_candidate" if self.candidate_id == CANDIDATE_ID else "original"
+        )
         if self.operating_mode == "validated_forecast" and not (
             self.target_contract_status == "verified"
             and self.meta.get("target_mode") == "forecast"
@@ -80,6 +88,11 @@ class ModelService:
     def domain_shift_warning(self):
         if self.operating_mode != "exploratory_out_of_domain":
             return None
+        if self.candidate_id == CANDIDATE_ID:
+            return (
+                "Simulator-specific candidate trained on sim.synth-generated Paris "
+                "station data only; it is not validated on measured Paris data."
+            )
         warning = (
             "Exploratory out-of-domain inference only: synthetic Paris station "
             "entities are not represented in the model's training entities."
@@ -101,6 +114,8 @@ class ModelService:
             "operating_mode": self.operating_mode,
             "target_contract_status": self.target_contract_status,
             "domain_shift_warning": self.domain_shift_warning,
+            "model_selection": self.model_selection,
+            "candidate_id": self.candidate_id,
         }
 
     def entity_statistics_provenance(self, entity_ids):
@@ -137,3 +152,73 @@ class ModelService:
             raise ValueError("Inference matrix does not match the saved feature schema.")
         pred, prob = P.hurdle_predict(self.clf, self.reg, X)
         return pred, prob
+
+
+def load_forecast_model(
+    dataset: str,
+    station_mode: str,
+    *,
+    selection: str | None = None,
+    original_artifact_directory: str | Path = ART,
+    candidate_artifact_directory: str | Path = CANDIDATE_ART,
+) -> ModelService:
+    """Load the selected model without mixing candidate and original artifacts."""
+    dataset = str(dataset).strip().lower()
+    station_mode = str(station_mode).strip().lower()
+    requested = str(
+        selection if selection is not None
+        else os.environ.get("SIM_FORECAST_MODEL", "auto")
+    ).strip().lower()
+    if requested not in FORECAST_MODEL_CHOICES:
+        raise ValueError(
+            "SIM_FORECAST_MODEL must be one of "
+            f"{sorted(FORECAST_MODEL_CHOICES)}; received {requested!r}."
+        )
+
+    candidate_is_compatible = dataset == "paris" and station_mode == "synthetic"
+    selected = requested
+    if selected == "auto":
+        selected = "synthetic_candidate" if candidate_is_compatible else "original"
+    if selected == "synthetic_candidate" and not candidate_is_compatible:
+        raise ValueError(
+            "The synthetic-domain candidate is supported only for synthetic Paris; "
+            "select SIM_FORECAST_MODEL=original for other modes."
+        )
+
+    if selected == "original":
+        model = ModelService(
+            original_artifact_directory,
+            operating_mode="exploratory_out_of_domain",
+        )
+    else:
+        model = ModelService(
+            candidate_artifact_directory,
+            operating_mode="exploratory_out_of_domain",
+        )
+        metadata = model.meta
+        expected_entities = {
+            "paris_batignolles",
+            "paris_bercy",
+            "paris_ivry",
+            "paris_la_defense",
+            "paris_montparnasse",
+            "paris_republique",
+        }
+        if (
+            metadata.get("candidate_id") != CANDIDATE_ID
+            or metadata.get("target_contract_status")
+            != "verified_for_synthetic_simulation"
+            or metadata.get("target_mode") != "next_hour_synthetic_simulation"
+            or metadata.get("feature_pipeline")
+            != "existing pipeline.py and session_to_hourly.py"
+            or metadata.get("original_feature_contract_preserved") is not True
+            or list(metadata.get("feature_columns", ())) != model.columns
+            or int(metadata.get("n_features", -1)) != len(model.columns)
+            or set(metadata.get("station_entities", ())) != expected_entities
+        ):
+            raise ValueError(
+                "Synthetic candidate metadata does not match the verified "
+                "Stage 10 feature, target, or station contract."
+            )
+    model.model_selection = selected
+    return model

@@ -7,6 +7,7 @@ ground truth for charging energy.
 """
 
 import math
+import logging
 from bisect import bisect_right
 from collections import deque
 
@@ -23,13 +24,14 @@ from .demand_profiles import HistoricalDemandProfile
 from .features_rt import KEEP_HOURS, FeatureBuffer
 from .infrastructure import SyntheticInfrastructure
 from .mappo_runtime import MAPPOController
-from .roads import RoadNetwork
+from .roads import RoadNetwork, map_station_access
 from .station_provider import DATASET_CONFIG
 from .synthetic_warmup import WARMUP_SEED, generate_synthetic_warmup
 
 SIM_HOUR_WALL_SECONDS = 8.0        # 1 simulated hour per 8 wall seconds
 METRIC_WINDOW = 72                  # rolling window, in simulated hours
 TRIP_SPEED_KPH = (18.0, 32.0)
+log = logging.getLogger(__name__)
 
 
 class MAPPOInferenceError(RuntimeError):
@@ -225,6 +227,7 @@ class Engine:
         station_cache=None,
         refresh_stations=False,
         max_stations=MAX_STATIONS,
+        road_network=None,
     ):
         self.rng = np.random.default_rng(seed)
         self.model = model
@@ -269,14 +272,7 @@ class Engine:
                 raise ValueError(
                     "Synthetic geography is available only for the Paris demo."
                 )
-            self.sites, all_stations = st.build()
-            self.stations = [
-                next(
-                    station for station in all_stations
-                    if station["entity_id"] == site["entity_id"]
-                )
-                for site in self.sites
-            ]
+            self.sites, self.stations, station_metadata = st.build_paris_belib()
             if len(self.stations) != MAX_STATIONS:
                 raise ValueError(
                     "The existing MAPPO checkpoint requires exactly "
@@ -285,18 +281,34 @@ class Engine:
             self.timezone = "Europe/Paris"
             source_dataset = "paris"
             region = "France"
-            self.centre = st.CENTRE
+            station_coordinates = [
+                (float(station["lon"]), float(station["lat"]))
+                for station in self.stations
+            ]
+            self.centre = (
+                sum(point[0] for point in station_coordinates) / len(station_coordinates),
+                sum(point[1] for point in station_coordinates) / len(station_coordinates),
+            )
             self.geography = {
                 "dataset": "paris",
                 "dataset_label": "Paris, France",
-                "provider": "synthetic",
-                "attribution": None,
+                "provider": "paris_data_belib",
+                "attribution": (
+                    "City of Paris — Belib' public EV charging station dataset"
+                ),
                 "cache_used": False,
-                "location_note": "Station coordinates and demand are synthetic.",
-                "station_source": "synthetic",
+                "location_note": (
+                    "Station locations are official Paris Data Belib sites; "
+                    "demand and trips are synthetic."
+                ),
+                "station_source": "paris_data_belib",
                 "demand_source": "synthetic_profile",
                 "controller": "MAPPO",
                 "station_mode": "synthetic",
+                "station_snapshot_date": station_metadata.get("snapshot_date"),
+                "station_capacity_note": station_metadata.get(
+                    "station_capacity_note"
+                ),
             }
         else:
             raise ValueError("station_mode must be 'synthetic' or 'osm'.")
@@ -392,11 +404,58 @@ class Engine:
             )
             self.initial_mappo_frame["forecast_hour"] = self.now.isoformat()
 
-        cached_road = RoadNetwork.load() if self.dataset == "paris" else None
-        self.synthetic_road = RoadNetwork.synthetic(self.stations, seed=seed)
-        self.road = cached_road or self.synthetic_road
+        if road_network is not None:
+            self.road = road_network
+        elif self.dataset == "paris":
+            self.road = RoadNetwork.load()
+            if self.road is None:
+                raise FileNotFoundError(
+                    "The offline Paris road graph is missing. Run "
+                    "`python -m sim.roads` during setup before starting the Twin."
+                )
+        else:
+            self.road = RoadNetwork.synthetic(self.stations, seed=seed)
         self.routing_mode = self.road.routing_mode
-        self.routed = self.routing_mode == "osm_cached"
+        self.routed = self.routing_mode.startswith("osm")
+        self.routing_failures = 0
+        if self.dataset == "paris":
+            if station_mode == "synthetic":
+                access_by_station = self.road.station_access
+            else:
+                routable_stations = [
+                    {
+                        **station,
+                        "source_station_id": station.get(
+                            "source_station_id",
+                            f"{station.get('osm_type', 'osm')}/{station.get('osm_id', station['id'])}",
+                        ),
+                    }
+                    for station in self.stations
+                ]
+                access_by_station = map_station_access(
+                    self.road.G, routable_stations
+                )
+            if set(access_by_station) != {str(station["id"]) for station in self.stations}:
+                raise ValueError(
+                    "The cached road access map does not match the six Paris sites. "
+                    "Run `python -m sim.roads` to rebuild it."
+                )
+            for station in self.stations:
+                access = access_by_station[str(station["id"])]
+                expected_source_station_id = station.get(
+                    "source_station_id",
+                    f"{station.get('osm_type', 'osm')}/{station.get('osm_id', station['id'])}",
+                )
+                if (
+                    access.get("source_station_id")
+                    != expected_source_station_id
+                    or access.get("actual_coordinates")
+                    != [float(station["lon"]), float(station["lat"])]
+                ):
+                    raise ValueError(
+                        f"Cached road access for {station['id']} is stale. "
+                        "Run `python -m sim.roads` to rebuild it."
+                    )
         station_lons = [float(station["lon"]) for station in self.stations]
         station_lats = [float(station["lat"]) for station in self.stations]
         self.origins = self.road.origin_points((
@@ -406,11 +465,16 @@ class Engine:
             max(station_lats) + 0.02,
         ))
         if not self.origins:
-            self.origins = self.synthetic_road.origin_points()
+            raise ValueError(
+                "No routable vehicle origins are available near the selected sites."
+            )
         self.infrastructure = SyntheticInfrastructure(
             self.stations, self.road,
             station_source=self.geography["station_source"],
         )
+        self.stations_by_id = {
+            str(station["id"]): station for station in self.stations
+        }
         self.station_points = {
             str(station["id"]): max(1, int(station.get("n_points") or 1))
             for station in self.stations
@@ -425,14 +489,34 @@ class Engine:
         }
         self.station_power_kw = {
             str(station["id"]): (
-                float(station["rated_kw"])
-                if station.get("rated_kw") is not None else 7.4
+                sum(
+                    float(value)
+                    for value in station.get(
+                        "power_ratings_kw_by_pdc", {}
+                    ).values()
+                    if value is not None
+                ) / max(
+                    1,
+                    sum(
+                        value is not None
+                        for value in station.get(
+                            "power_ratings_kw_by_pdc", {}
+                        ).values()
+                    ),
+                )
+                if station.get("power_ratings_kw_by_pdc")
+                else (
+                    float(station["rated_kw"])
+                    if station.get("rated_kw") is not None else 7.4
+                )
             )
             for station in self.stations
         }
         self.station_power_sources = {
             str(station["id"]): (
-                "station_metadata"
+                "paris_data_point_nominal_ratings_mean"
+                if station.get("power_ratings_kw_by_pdc")
+                else "station_metadata"
                 if station.get("rated_kw") is not None
                 else "estimated_default_7.4_kw_per_port"
             )
@@ -546,6 +630,20 @@ class Engine:
             "actual_unserved": float(info["actual_unserved"]),
             "renewable_used": float(info["renewable_used"]),
             "grid_used": float(info["grid_used"]),
+            "renewable_available": float(info["renewable_available"]),
+            "renewable_allocated": float(info["renewable_allocated"]),
+            "grid_allocated": float(info["grid_allocated"]),
+            "allocated_energy": float(info["allocated_energy"]),
+            "unused_or_curtailed_energy": float(info["unused_or_curtailed_energy"]),
+            "unused_renewable_available": float(info["unused_renewable_available"]),
+            "unallocated_renewable": float(info["unallocated_renewable"]),
+            "curtailed_allocated_renewable": float(info["curtailed_allocated_renewable"]),
+            "curtailed_allocated_grid": float(info["curtailed_allocated_grid"]),
+            "grid_capacity_kwh": float(info["total_grid_capacity"]),
+            "grid_load_after": float(info["grid_load_after"]),
+            "grid_utilization": float(info["grid_utilization"]),
+            "station_utilization": dict(info["station_utilization_by_station"]),
+            "constraint_violations": info.get("constraint_violations", {}),
             "renewable_utilization": (
                 float(info["renewable_used"]) / float(info["renewable_available"])
                 if float(info["renewable_available"]) > 0 else 0.0
@@ -572,12 +670,27 @@ class Engine:
                 for station_id in self.mappo.station_ids
             },
             "generation": generation,
-            "forecast": dict(forecast_by_station),
+            "forecast": dict(info["forecast_demand"]),
             "actual_demand": dict(actual_by_station),
         }
         metrics["feeder_flows"] = self.infrastructure.hourly_feeder_flows(
             metrics["station_energy"], generation
         )
+        if hasattr(self.infrastructure, "validate_hourly_flows"):
+            validation = self.infrastructure.validate_hourly_flows(
+                metrics["station_energy"],
+                generation,
+                current_grid_load=float(info["current_grid_load"]),
+            )
+            metrics["infrastructure_validation"] = {
+                "valid": validation["valid"],
+                "violations": validation["violations"],
+                "topology_valid": validation["topology_valid"],
+                "substation_throughput_kwh": validation["substation_throughput_kwh"],
+                "substation_throughput_within_grid_rating": validation[
+                    "substation_throughput_within_grid_rating"
+                ],
+            }
         self._pending_strategy_metrics = metrics
         self.completed_status = {
             "available": True,
@@ -618,8 +731,7 @@ class Engine:
                 station = self.by_entity[e][
                     self.rng.integers(len(self.by_entity[e]))
                 ]
-                origin = self._outer_point()
-                path = self._path(origin, [station["lon"], station["lat"]])
+                origin, path = self._route_to_station(station)
                 speed_kph = float(self.rng.uniform(*TRIP_SPEED_KPH))
                 travel_seconds = max(
                     1.0,
@@ -684,15 +796,40 @@ class Engine:
         return list(self.origins[self.rng.integers(len(self.origins))])
 
     def _path(self, origin, dest):
-        """Use cached roads or the connected deterministic synthetic graph."""
-        if self.road is not None:
-            r = self.road.route(tuple(origin), tuple(dest))
-            if r and len(r) > 1:
-                return r
-        fallback = self.synthetic_road.route(tuple(origin), tuple(dest))
-        if fallback and len(fallback) > 1:
-            return fallback
-        raise RuntimeError("No connected synthetic route exists for this trip.")
+        """Return a path on the configured road graph, never a straight-line fallback."""
+        route = self.road.route(tuple(origin), tuple(dest))
+        if route and len(route) > 1:
+            return route
+        self.routing_failures += 1
+        raise RuntimeError(
+            f"No valid directed road route exists from {origin!r} to {dest!r}."
+        )
+
+    def _route_to_station(self, station):
+        destination = [float(station["lon"]), float(station["lat"])]
+        for _ in range(min(64, len(self.origins))):
+            origin = self._outer_point()
+            route = self.road.route(tuple(origin), tuple(destination))
+            if route and len(route) > 1:
+                return origin, route
+            self.routing_failures += 1
+        raise RuntimeError(
+            f"Could not find a directed road route to station {station['id']} "
+            f"after trying alternate origins ({self.routing_failures} route failures)."
+        )
+
+    def _route_from_station(self, station_id):
+        origin = self.station_xy[station_id]
+        for _ in range(min(64, len(self.origins))):
+            destination = self._outer_point()
+            route = self.road.route(tuple(origin), tuple(destination))
+            if route and len(route) > 1:
+                return route
+            self.routing_failures += 1
+        raise RuntimeError(
+            f"Could not find a directed road route away from station {station_id} "
+            f"after trying alternate destinations ({self.routing_failures} route failures)."
+        )
 
     def _spawn_departure(self, session):
         """Continue the same vehicle on its outbound trip after charging."""
@@ -706,7 +843,7 @@ class Engine:
             raise RuntimeError(
                 f"Charging session {session.station_id} has no associated vehicle."
             )
-        path = self._path(list(xy), self._outer_point())
+        path = self._route_from_station(session.station_id)
         speed_kph = float(self.rng.uniform(*TRIP_SPEED_KPH))
         vehicle.start_departure(path, self.now, speed_kph)
         self._routes_dirty = True
@@ -820,9 +957,19 @@ class Engine:
                 "port_power_kw": power_per_port,
                 "port_power_source": getattr(
                     self, "station_power_sources", {}
-                ).get(station_id, "estimated_default_7.4_kw_per_port"),
-                "capacity_kw": power_per_port * port_count,
-                "available_power_kw": power_per_port * available,
+                ).get(station_id, "estimated_default_7.4_kw_per_point"),
+                "capacity_kw": (
+                    None if self.stations_by_id[station_id].get(
+                        "station_source"
+                    ) == "paris_data_belib"
+                    else power_per_port * port_count
+                ),
+                "available_power_kw": (
+                    None if self.stations_by_id[station_id].get(
+                        "station_source"
+                    ) == "paris_data_belib"
+                    else power_per_port * available
+                ),
             }
         return status
 
@@ -840,7 +987,8 @@ class Engine:
                 actual[s.entity_id] += energy
                 actual_by_station[s.station_id] += energy
         for s in self.hour_sessions:
-            started[s.entity_id].append(s.connect)
+            if h0 <= s.connect < h1:
+                started[s.entity_id].append(s.connect)
 
         for e in self.entities:
             self.buffer.append(e, h0, actual[e], started[e])
@@ -869,6 +1017,19 @@ class Engine:
             inference_error = exc
             strategy_action = {}
             strategy_step = self._pending_strategy_metrics
+        next_generation = self.infrastructure.generation(h1)
+        completed_generation = (
+            strategy_step.get("generation")
+            if self.completed_status["available"]
+            and strategy_step.get("generation") is not None
+            else next_generation
+        )
+        completed_renewable_available = (
+            strategy_step.get("renewable_available")
+            if self.completed_status["available"]
+            and strategy_step.get("renewable_available") is not None
+            else self.mappo.environment.renewable_available
+        )
         mappo_frame = {
             "station_count": len(self.mappo.station_ids),
             "station_ids": list(self.mappo.station_ids),
@@ -877,7 +1038,8 @@ class Engine:
             "current_demand": dict(actual_by_station),
             "capacity_kwh": dict(self.mappo.capacities),
             "capacity_source": dict(self.mappo.capacity_sources),
-            "renewable_availability_kwh": self.mappo.environment.renewable_available,
+            "renewable_availability_kwh": completed_renewable_available,
+            "next_hour_renewable_availability_kwh": self.mappo.environment.renewable_available,
             "grid_capacity_kwh": self.mappo.environment.grid_capacity,
             "next_hour_plan": strategy_action,
             "planned_renewable_request": {
@@ -897,7 +1059,8 @@ class Engine:
                 for station in self.mappo.station_ids
             },
             "renewable_utilization": strategy_step.get("renewable_utilization"),
-            "generation": self.infrastructure.generation(h1),
+            "generation": completed_generation,
+            "next_hour_generation": next_generation,
             "completed_step": strategy_step,
             "controller": self.allocation_strategy,
             "strategy": self.allocation_strategy,
@@ -929,7 +1092,7 @@ class Engine:
             self.last_actual[e] = a
 
         self.active = [s for s in self.active if s.end > h1]
-        self.hour_sessions = []
+        self.hour_sessions = [s for s in self.hour_sessions if s.connect >= h1]
         self.hour_start = h1
         self.sim_hours += 1
         self._schedule_hour(h1)
@@ -996,6 +1159,11 @@ class Engine:
                 "k": v.kind,
                 "state": v.state,
                 "station_id": v.station,
+                "destination_station_id": (
+                    v.station if v.kind == "in" else None
+                ),
+                "destination_lon": round(v.path[-1][0], 6),
+                "destination_lat": round(v.path[-1][1], 6),
                 "speed_kph": round(v.speed_kph, 3),
                 "bearing": round(bearing, 3),
                 "route_progress": round(progress_m, 3),
@@ -1033,7 +1201,10 @@ class Engine:
                 vehicle for vehicle in self.vehicles.values()
                 if vehicle.state not in {"charging", "queued"}
             ]
-            frame["routes"] = [_thin(vehicle.path) for vehicle in moving_vehicles]
+            frame["routes"] = [
+                [[round(lon, 6), round(lat, 6)] for lon, lat in vehicle.path]
+                for vehicle in moving_vehicles
+            ]
             frame["route_vehicle_ids"] = [
                 vehicle.id for vehicle in moving_vehicles
             ]

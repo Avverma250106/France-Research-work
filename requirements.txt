@@ -16,3 +16,7 @@ networkx>=3.0           # local street routing over the cached OSM graph
 
 # MARL (marl/, sim/mappo_runtime.py)
 torch>=2.0
+
+# MAPPO forecast-comparison experiment statistics and saved-result graphs
+scipy>=1.10
+matplotlib>=3.7

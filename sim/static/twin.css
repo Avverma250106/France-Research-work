@@ -196,7 +196,7 @@ button, select { font: inherit; }
   pointer-events: none;
   transition: opacity .25s ease;
 }
-.map-stage[data-map-fallback="true"]::before { opacity: 1; }
+.map-stage::before { opacity: 1; }
 .map-stage::after {
   position: absolute;
   z-index: 1;
@@ -205,9 +205,8 @@ button, select { font: inherit; }
   content: "";
   pointer-events: none;
 }
-.map-stage[data-map-fallback="true"]::after { background: rgba(5, 14, 18, .08); }
 #map { position: absolute; inset: 0; }
-.map-fallback-note {
+.map-offline-note {
   position: absolute;
   z-index: 3;
   right: 16px;
@@ -220,7 +219,6 @@ button, select { font: inherit; }
   font: 8px var(--mono);
   letter-spacing: .04em;
 }
-.map-fallback-note[hidden] { display: none; }
 .energy-network { position: absolute; z-index: 2; inset: 0; pointer-events: none; }
 #energy-flow-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .energy-source {
@@ -467,7 +465,7 @@ button, select { font: inherit; }
   .map-caption { font-size: 8px; }
   .map-legend { bottom: 8px; left: 8px; gap: 7px 10px; max-width: calc(100% - 16px); padding: 7px 8px; font-size: 7px; }
   .map-message { display: none; }
-  .map-fallback-note { right: 8px; bottom: 62px; left: 8px; padding: 6px 7px; font-size: 7px; text-align: center; }
+  .map-offline-note { right: 8px; bottom: 62px; left: 8px; padding: 6px 7px; font-size: 7px; text-align: center; }
   .energy-source { top: 57px; width: 148px; min-width: 0; gap: 6px; padding: 6px 7px; }
   .renewable-source { left: calc(50% + 65px); }
   .grid-source { left: calc(50% + 65px); top: 137px; }

@@ -46,9 +46,25 @@ def _scheduled_engine(seed):
             "lat": 48.85237370261682,
         }]
     }
-    engine.origins = [[2.365, 48.84], [2.395, 48.865], [2.37, 48.87]]
-    engine.road = None
     engine.synthetic_road = RoadNetwork.synthetic(engine.by_entity["entity-1"])
+    engine.road = engine.synthetic_road
+    station = engine.by_entity["entity-1"][0]
+    nearest = min(
+        engine.road.G.nodes,
+        key=lambda node: _distance_m(
+            (station["lon"], station["lat"]),
+            (
+                engine.road.G.nodes[node]["lon"],
+                engine.road.G.nodes[node]["lat"],
+            ),
+        ),
+    )
+    station["lon"] = engine.road.G.nodes[nearest]["lon"]
+    station["lat"] = engine.road.G.nodes[nearest]["lat"]
+    engine.origins = [
+        engine.road.origin_points()[index] for index in (20, 120, 240)
+    ]
+    engine.routing_failures = 0
     engine.pending = deque()
     engine.now = pd.Timestamp("2025-01-06T00:00:00Z")
     return engine
@@ -116,14 +132,15 @@ def test_synthetic_road_graph_is_connected_and_produces_varied_routes():
     ]
     network = RoadNetwork.synthetic(stations, seed=19)
     repeat = RoadNetwork.synthetic(stations, seed=19)
-    target = stations[2]
+    target = network.G.nodes[135]
+    target_coordinates = (target["lon"], target["lat"])
     origins = network.origin_points()
     routes = [
-        network.route(tuple(origins[index]), (target["lon"], target["lat"]))
+        network.route(tuple(origins[index]), target_coordinates)
         for index in (20, 120, 240)
     ]
 
-    assert nx.is_connected(network.G)
+    assert nx.is_weakly_connected(network.G)
     assert network.routing_mode == "synthetic_network"
     assert routes == [
         repeat.route(tuple(origins[index]), (target["lon"], target["lat"]))
@@ -183,16 +200,19 @@ def test_vehicle_stays_at_station_while_charging_then_departs_as_same_vehicle():
     engine.active = []
     engine.hour_sessions = []
     engine.station_xy = {"st000": tuple(station)}
-    engine.origins = [[2.30, 48.88], [2.40, 48.82]]
-    engine.road = None
-    engine.synthetic_road = RoadNetwork.synthetic([{
+    engine.road = RoadNetwork.synthetic([{
         "id": "st000", "lon": station[0], "lat": station[1]
     }])
+    engine.origins = [
+        engine.road.origin_points()[index] for index in (0, 250)
+    ]
+    engine.routing_failures = 0
     engine.vid = 1
     engine.frame = 0
     engine._routes_dirty = False
     engine.station_points = {"st000": 1}
     engine.station_queues = {"st000": deque()}
+    engine.stations_by_id = {"st000": {"id": "st000"}}
 
     engine._drain()
     charging_frame = engine.positions()
@@ -261,6 +281,7 @@ def test_station_port_limit_queues_vehicles_and_starts_next_session():
     engine.hour_sessions = []
     engine.station_points = {"st000": 1}
     engine.station_queues = {"st000": deque([next_session, waiting_session])}
+    engine.stations_by_id = {"st000": {"id": "st000"}}
     engine.vehicles = {
         "v1": vehicle("v1", "charging", first),
         "v2": vehicle("v2", "queued", next_session),
@@ -284,7 +305,7 @@ def test_station_port_limit_queues_vehicles_and_starts_next_session():
         "queued_vehicles": 1,
         "port_count_source": "estimated_default_1_port",
         "port_power_kw": 7.4,
-        "port_power_source": "estimated_default_7.4_kw_per_port",
+        "port_power_source": "estimated_default_7.4_kw_per_point",
         "capacity_kw": 7.4,
         "available_power_kw": 0.0,
     }

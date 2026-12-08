@@ -10,6 +10,13 @@ Open **http://localhost:8008**. `/twin` is an alias for the same Digital Twin.
 Startup defaults to synthetic Paris stations and demand; neither station
 discovery nor road routing requires Overpass. The saved forecasting artifacts
 and six-agent MAPPO checkpoint are loaded as-is; startup does not train models.
+`SIM_FORECAST_MODEL=auto` uses the saved Stage 10 synthetic-domain candidate
+for synthetic Paris and the original model for other supported modes. Set
+`SIM_FORECAST_MODEL=original` to force the original model. The candidate is
+gitignored and must already exist under
+`artifacts/forecast_improvements/stage10_synthetic_adaptation/`; the server
+reports an explicit startup error rather than silently falling back if it is
+missing or incompatible.
 
 To explicitly start with real OpenStreetMap station geography, set
 `$env:SIM_STATION_MODE = "osm"` before running the server. In REAL mode,
@@ -28,6 +35,9 @@ Twin; no synthetic point should be presented as a verified physical charger.
 - MAPPO plans from the existing six-agent checkpoint; no proportional fallback
   is available in the Digital Twin.
 - The forecasting model and its exploratory target-contract status.
+- The selected model is identified in forecast metadata; the Stage 10
+  candidate is specific to generated synthetic Paris demand and is not
+  validated on measured Paris demand.
 - Clearly labeled synthetic solar, wind, substation, feeder, and station assets.
   Their coordinates and deterministic generation profiles are model inputs, not
   real Paris infrastructure or measured renewable output.
@@ -41,6 +51,8 @@ Twin; no synthetic point should be presented as a verified physical charger.
   it is waiting for a completed result.
 - Per-station demand, served/unserved energy, and renewable/grid energy used
   when the completed environment result supplies those fields.
+- The renewable utilization and reward for the last completed step, separate
+  from the forecast and plan for the next hour.
 
 Energy values are kWh for one simulated one-hour step. Aggregate totals remain
 aggregate values; they are not split among stations unless the environment

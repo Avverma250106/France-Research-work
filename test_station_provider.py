@@ -1,7 +1,9 @@
 import asyncio
 import json
+import math
 import urllib.error
 
+import networkx as nx
 import numpy as np
 import pandas as pd
 import pytest
@@ -19,6 +21,125 @@ from sim.station_provider import (
 )
 
 BBOX = (48.80, 2.20, 48.92, 2.46)
+
+
+def _road_network_for(stations):
+    graph = nx.MultiDiGraph()
+    coordinates = [
+        (float(station["lon"]), float(station["lat"]))
+        for station in stations
+    ]
+    min_lon, max_lon = min(x for x, _ in coordinates) - 0.02, max(
+        x for x, _ in coordinates
+    ) + 0.02
+    min_lat, max_lat = min(y for _, y in coordinates) - 0.02, max(
+        y for _, y in coordinates
+    ) + 0.02
+    grid = {}
+    rows, columns = 12, 12
+    for row in range(rows):
+        for column in range(columns):
+            node_id = 1000 + row * columns + column
+            point = (
+                min_lon + column * (max_lon - min_lon) / (columns - 1),
+                min_lat + row * (max_lat - min_lat) / (rows - 1),
+            )
+            grid[(row, column)] = (node_id, point)
+            graph.add_node(node_id, lon=point[0], lat=point[1])
+
+    def connect(start_id, start, end_id, end, way_id):
+        distance = math.hypot(
+            (end[0] - start[0]) * 111_000,
+            (end[1] - start[1]) * 111_000,
+        )
+        for source_id, source, target_id, target, suffix in (
+            (start_id, start, end_id, end, "f"),
+            (end_id, end, start_id, start, "r"),
+        ):
+            graph.add_edge(
+                source_id, target_id, key=f"{way_id}:{suffix}",
+                length_m=distance, highway="residential", name="fixture street",
+                maxspeed="30", speed_kph=30, access="yes", way_id=way_id,
+                segment_index=0, geometry=[list(source), list(target)],
+            )
+
+    way_id = 0
+    for row in range(rows):
+        for column in range(columns):
+            node_id, point = grid[(row, column)]
+            for neighbor in (
+                grid.get((row, column + 1)),
+                grid.get((row + 1, column)),
+            ):
+                if neighbor:
+                    connect(node_id, point, neighbor[0], neighbor[1], way_id)
+                    way_id += 1
+    station_access = {}
+    for index, station in enumerate(stations):
+        station_node = 10_000 + index
+        point = (float(station["lon"]), float(station["lat"]))
+        graph.add_node(station_node, lon=point[0], lat=point[1])
+        nearest = min(
+            grid.values(),
+            key=lambda entry: (entry[1][0] - point[0]) ** 2
+            + (entry[1][1] - point[1]) ** 2,
+        )
+        connect(
+            station_node, point, nearest[0], nearest[1], way_id
+        )
+        way_id += 1
+        source_id = str(station.get("source_station_id") or station["id"])
+        station_access[str(station["id"])] = {
+            "station_id": str(station["id"]),
+            "source_station_id": source_id,
+            "actual_coordinates": [point[0], point[1]],
+            "access_node_id": station_node,
+            "access_coordinates": [point[0], point[1]],
+            "connector_distance_m": 0.0,
+            "maximum_connector_distance_m": 150.0,
+        }
+    return sim_engine.RoadNetwork(graph, station_access=station_access)
+
+
+def _belib_fixture():
+    stations_list = [
+        {
+            "id": f"belib_site_{index + 1:02d}",
+            "entity_id": (
+                "paris_bercy", "paris_republique", "paris_montparnasse",
+                "paris_la_defense", "paris_batignolles", "paris_ivry",
+            )[index],
+            "legacy_forecast_entity_id": (
+                "paris_bercy", "paris_republique", "paris_montparnasse",
+                "paris_la_defense", "paris_batignolles", "paris_ivry",
+            )[index],
+            "agent_index": index,
+            "source_station_id": f"FR*V75*PPX{index:02d}",
+            "label": f"Paris Belib site {index + 1}",
+            "address": f"{index + 1} Rue de Test, Paris",
+            "arrondissement": "12e Arrondissement",
+            "lon": 2.30 + index * 0.01,
+            "lat": 48.83 + index * 0.01,
+            "n_points": index + 2,
+            "power_ratings_kw_by_pdc": {
+                f"point_{index}_{point}": 7.0 for point in range(index + 2)
+            },
+            "rated_kw": (120, 100, 160, 90, 75, 110)[index],
+            "capacity_source": "synthetic_modeled_assumption",
+        }
+        for index in range(6)
+    ]
+    sites = [
+        {
+            "entity_id": station["entity_id"],
+            "label": station["label"],
+            "lon": station["lon"],
+            "lat": station["lat"],
+            "n_stations": 1,
+        }
+        for station in stations_list
+    ]
+    return sites, stations_list, {"snapshot_date": "2026-12-08"}
 
 
 def _geocoder(_config):
@@ -253,7 +374,7 @@ def test_dataset_options_mark_real_and_synthetic_availability():
     }
 
 
-def test_default_startup_uses_offline_synthetic_paris_and_preserves_six_stations(
+def test_default_startup_uses_paris_belib_sites_and_preserves_six_agents(
     monkeypatch,
 ):
     class Model:
@@ -266,9 +387,20 @@ def test_default_startup_uses_offline_synthetic_paris_and_preserves_six_stations
 
     monkeypatch.delenv("SIM_STATION_MODE", raising=False)
     monkeypatch.delenv("SIM_DATASET", raising=False)
-    monkeypatch.setattr(sim_server, "ModelService", Model)
+    monkeypatch.setattr(
+        sim_server, "load_forecast_model",
+        lambda *_args, **_kwargs: Model(),
+    )
     monkeypatch.setattr(sim_engine, "MAPPOController", Controller)
-    monkeypatch.setattr(sim_engine.RoadNetwork, "load", lambda: None)
+    sites, belib_stations, metadata = _belib_fixture()
+    monkeypatch.setattr(
+        stations, "build_paris_belib",
+        lambda: (sites, belib_stations, metadata),
+    )
+    monkeypatch.setattr(
+        sim_engine.RoadNetwork, "load",
+        lambda: _road_network_for(belib_stations),
+    )
     monkeypatch.setattr(
         stations,
         "build_osm",
@@ -277,22 +409,21 @@ def test_default_startup_uses_offline_synthetic_paris_and_preserves_six_stations
 
     _, engine = sim_server._boot()
 
-    expected_coordinates = {
-        "st000": (2.380444505974291, 48.85237370261682),
-        "st014": (2.3599998728181384, 48.87197520958654),
-        "st026": (2.312361121423814, 48.84680919419099),
-        "st036": (2.266329784408411, 48.87457447845974),
-        "st052": (2.295479518515355, 48.876835399885785),
-        "st061": (2.3796337110801082, 48.80641363330287),
-    }
     assert engine.station_mode == "synthetic"
-    assert engine.geography["station_source"] == "synthetic"
+    assert engine.geography["station_source"] == "paris_data_belib"
     assert engine.geography["demand_source"] == "synthetic_profile"
     actual_coordinates = {
         station["id"]: (station["lon"], station["lat"])
         for station in engine.stations
     }
+    expected_coordinates = {
+        station["id"]: (station["lon"], station["lat"])
+        for station in belib_stations
+    }
     assert set(actual_coordinates) == set(expected_coordinates)
+    assert [station["source_station_id"] for station in engine.stations] == [
+        station["source_station_id"] for station in belib_stations
+    ]
     for station_id, coordinates in expected_coordinates.items():
         assert actual_coordinates[station_id] == pytest.approx(coordinates)
 
@@ -438,7 +569,10 @@ def test_engine_uses_osm_points_without_changing_forecast_feature_boundary(monke
     monkeypatch.setattr(
         stations, "load_station_catalog", lambda *_args, **_kwargs: catalog
     )
-    monkeypatch.setattr(sim_engine.RoadNetwork, "load", lambda: None)
+    monkeypatch.setattr(
+        sim_engine.RoadNetwork, "load",
+        lambda: _road_network_for(catalog["stations"]),
+    )
 
     class RecordingModel:
         meta = {"expanding_state": {}}
